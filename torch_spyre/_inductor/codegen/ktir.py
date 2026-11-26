@@ -83,7 +83,13 @@ from torch_spyre._inductor.constants import (
 )
 from torch_spyre._inductor.core_mapping import core_mappings_equal
 from torch_spyre._inductor.logging_utils import get_inductor_logger
-from torch_spyre._inductor.op_spec import LoopSpec, OpSpec, TensorArg, UnimplementedOp
+from torch_spyre._inductor.op_spec import (
+    LoopSpec,
+    OpSpec,
+    TensorArg,
+    UnimplementedOp,
+    is_lx_relayout_identity,
+)
 from torch_spyre._inductor.pass_utils import coeff_through_floor
 
 # The module's one logger, and the reason it has one is ``PlanFusion``: a table
@@ -544,7 +550,56 @@ class LoopStep:
     body: tuple[Step, ...]
 
 
-Step = ComputeStep | LoopStep
+@dataclasses.dataclass(frozen=True)
+class DistributedView:
+    """A tensor held across the cores' scratchpads, composed into one view.
+
+    One part per owning core: that core's share, at ``buffer``'s LX address in its
+    own scratchpad, placed at ``origins`` in the composed tensor's device
+    coordinates.  ``buffer`` describes the share (its address, its per-core
+    layout, its element type), the same record an ordinary stage's LX access
+    views; ``extent`` is the whole tensor's ``device_size``, which the parts cover
+    exactly.
+    """
+
+    buffer: Buffer
+    extent: tuple[int, ...]
+    origins: tuple[tuple[int, tuple[int, ...]], ...]  # (core, origin) per part
+
+
+@dataclasses.dataclass(frozen=True)
+class RelayoutStep:
+    """An LX relayout: move a tensor between two ownerships across the cores.
+
+    The design of triton#245: both sides composed, as ``src`` and ``dst``, and
+    every core moving its own destination share with one load from ``src`` and
+    one store into ``dst``, unguarded.  A store through a composed view lands only
+    in the part the storing core holds, so a core stores only into its own
+    scratchpad, and the load feeding it reads from whichever cores hold the
+    source of that share.
+
+    ``tile`` is the per-core share of the destination, whose ``index_coeffs``
+    place it in the composed space from this core's slices of ``divisions`` (the
+    destination's ownership).  The same tile indexes both views, since source
+    and destination are one tensor in one device layout.
+
+    ``ins``, ``out``, ``out_buf_id``, ``store`` and ``stage`` mean what they mean
+    on a ``ComputeStep``, so the checks that walk the steps read a relayout as
+    a stage that reads the source and writes the destination.
+    """
+
+    src: DistributedView
+    dst: DistributedView
+    tile: Access
+    ins: tuple[tuple[str, Access], ...]
+    out: Access
+    out_buf_id: str
+    stage: int
+    divisions: tuple[Division, ...]
+    store: bool = True
+
+
+Step = ComputeStep | LoopStep | RelayoutStep
 
 
 # ---------------------------------------------------------------------------
@@ -1547,9 +1602,13 @@ def _check_handoffs(specs: Sequence[Any], grid: tuple[int, ...]) -> None:
         if roles is None:
             continue
         out, inputs = roles
+        # An LX relayout reads its source through a view composed of every
+        # owner's share, so it is the one reader that may take other slices than
+        # the cores wrote: reading across the cores is what it is for.
+        relayout = is_lx_relayout_identity(spec.op, spec.args, spec.op_info)
         for arg in inputs:
             writer = writers.get(buf_id(arg))
-            if writer is None:
+            if writer is None or relayout:
                 continue
             if total > 1 and not core_mappings_equal(
                 spec.core_id_to_work_slice or {},
@@ -1911,6 +1970,11 @@ class KernelPlan:
                 raise NotImplementedError(
                     f"OpSpec->KTIR: unexpected spec entry {type(entry).__name__}"
                 )
+            if is_lx_relayout_identity(entry.op, entry.args, entry.op_info):
+                stage = self._next_stage
+                self._next_stage += 1
+                steps.append(self._relayout_step(entry, loops, stage))
+                continue
             if entry.op not in KtirBuilder.RECIPES:
                 raise NotImplementedError(
                     f"OpSpec->KTIR: op {entry.op!r} is not supported yet "
@@ -2142,6 +2206,108 @@ class KernelPlan:
             # any passed-in buffer.
             store=not is_threaded(out),
         )
+
+    def _relayout_step(
+        self, spec: OpSpec, loops: Sequence[LoopSpec], stage: int
+    ) -> RelayoutStep:
+        """An LX relayout identity: the source and destination, each composed
+        from its ownership, and the tile each core moves.
+
+        Each side's ownership is its ``TensorArg.work_division``, in the op's
+        iteration symbols: which slice of each divided symbol every core holds.
+        A part's origin is its owner's slices times the per-core step along each
+        device axis, the same rows an ordinary access is placed by, so the parts
+        tile the tensor as the frontend divided it.
+        """
+        if loops:
+            raise NotImplementedError(
+                "OpSpec->KTIR: an LX relayout inside a loop is not supported yet"
+            )
+        source, destination = spec.args
+        src, _src_divisions, _src_tile = self._owned_view(spec, source)
+        dst, divisions, tile = self._owned_view(spec, destination)
+        src_access = dataclasses.replace(tile, buffer=src.buffer)
+        dst_access = dataclasses.replace(tile, buffer=dst.buffer)
+        return RelayoutStep(
+            src=src,
+            dst=dst,
+            tile=tile,
+            ins=((buf_id(source), src_access),),
+            out=dst_access,
+            out_buf_id=buf_id(destination),
+            stage=stage,
+            divisions=divisions,
+        )
+
+    def _owned_view(
+        self, spec: OpSpec, arg: TensorArg
+    ) -> tuple[DistributedView, tuple[Division, ...], Access]:
+        """``arg`` composed from its owners, its ownership as divisions, and one
+        owner's share as a tile placed by them."""
+        ownership = arg.work_division
+        assert ownership is not None, "a certified relayout carries both ownerships"
+        total = self.grid[0]
+        owners = functools.reduce(
+            lambda a, n: a * int(n), ownership.work_slices.values(), 1
+        )
+        if ownership.physical_core_count != total or owners != total:
+            # Several cores holding one slice (replication), or fewer cores than
+            # the kernel's, need the parts laid out differently.
+            raise NotImplementedError(
+                f"OpSpec->KTIR: {arg.name!r} of an LX relayout is held as "
+                f"{owners} slices on {ownership.physical_core_count} cores of a "
+                f"{total}-core grid; replicated or partial ownership is not "
+                "supported yet"
+            )
+        symbols = [
+            symbol
+            for symbol in spec.iteration_space
+            if int(ownership.work_slices.get(symbol, 1)) > 1
+        ]
+        divisors = {symbol: int(ownership.work_slices[symbol]) for symbol in symbols}
+        extent, rows = _divide(arg, symbols, divisors)
+        core_id = sympy.Symbol(_CORE_ID)
+        slices = {
+            symbol: sympy.sympify(ownership.core_id_to_work_slice[symbol])
+            for symbol in symbols
+        }
+        origins = []
+        for core in range(total):
+            at = [int(slices[symbol].subs(core_id, core)) for symbol in symbols]
+            origins.append(
+                (
+                    core,
+                    tuple(
+                        sum(row[axis] * index for row, index in zip(rows, at))
+                        for axis in range(len(extent))
+                    ),
+                )
+            )
+        divisions = tuple(
+            Division(
+                symbol=str(symbol),
+                div=divisors[symbol],
+                steps=_core_index_steps(slices[symbol], total),
+            )
+            for symbol in symbols
+        )
+        # The share, as an ordinary LX access views it: the per-core extent at
+        # the share's address, which every part of the composed view repeats.
+        share = dataclasses.replace(arg, device_size=list(extent))
+        layout, _ = _solve_layout(share, ())
+        elems = ElemTypes.of(arg.device_dtype, _arrangement(arg))
+        buffer = _buffer(
+            share,
+            layout,
+            elems,
+            bake_addresses=self.options.bake_addresses,
+            frontend_pool_allocation=self.options.frontend_pool_allocation,
+        )
+        self.buffers.setdefault(buf_id(arg), buffer)
+        whole = tuple(_static(size) for size in arg.device_size)
+        view = DistributedView(buffer=buffer, extent=whole, origins=tuple(origins))
+        tile = _access(arg, extent, rows, Layout(extent=whole, strides=()), elems)
+        return view, divisions, tile
 
     def _access_of(
         self,
@@ -3295,6 +3461,8 @@ class KtirBuilder:
                     self.emit(step.body)
             elif isinstance(step, ComputeStep):
                 self.compute(step)
+            elif isinstance(step, RelayoutStep):
+                self.relayout(step)
             else:
                 # Every step a plan can hold is handled above, so reaching here
                 # is a plan bug, not an unsupported request.  AssertionError (not
@@ -3409,7 +3577,15 @@ class KtirBuilder:
         is not emitted, and an empty sum is the function-entry ``%c0`` rather than
         a fresh zero, so a dim no level walks indexes the view with the one zero.
         """
-        sizes = list(access.extent)
+        # A threaded buffer has no view, and the plan gives it no access to tile:
+        # reaching here without one is a plan bug, not an unsupported request.
+        assert access.buffer is not None, "access tile of a buffer with no view"
+        # The indices before the view, so a stage's text reads index, view, tile.
+        indices = self._indices(access)
+        return self._tile(self.view(stage, access.buffer), access, indices)
+
+    def _indices(self, access: Access) -> list:
+        """``access``'s index along each view dim, from the levels open now."""
         ivs = self.env.ivs()
         indices = []
         for coeffs in access.index_coeffs:
@@ -3425,14 +3601,16 @@ class KtirBuilder:
                 if terms
                 else self.c0
             )
+        return indices
+
+    def _tile(self, view, access: Access, indices: list):
+        """``ktdp.construct_access_tile`` of ``access``'s extent into ``view``."""
+        sizes = list(access.extent)
         identity = ir.AffineMapAttr.get(ir.AffineMap.get_identity(len(sizes)))
-        # A threaded buffer has no view, and the plan gives it no access to tile:
-        # reaching here without one is a plan bug, not an unsupported request.
-        assert access.buffer is not None, "access tile of a buffer with no view"
         return self.val(
             ktdp.construct_access_tile(
                 result=ktdp.AccessTileType.get(sizes, ir.IndexType.get()),
-                base=self.view(stage, access.buffer),
+                base=view,
                 # How the view is indexed, and the order of the tile's own axes.
                 # Both identity: the tile covers the view one-to-one.
                 base_map=identity,
@@ -3441,6 +3619,62 @@ class KtirBuilder:
                 # SSA operands for symbols in base_map; it uses none.
                 symbol_operands=[],
                 access_tile_set=self.coord_set(sizes),
+            )
+        )
+
+    def relayout(self, step: RelayoutStep) -> None:
+        """Both sides composed, and this core's destination share moved: one
+        load from the source view, one store into the destination view.
+
+        Unguarded: every core runs it, and each stores only into the part of the
+        destination it holds.  The views are the stage's own, like every view.
+        """
+        self.env.set_cores(self.core_portions(step.divisions))
+        src = self.distributed_view(step.src)
+        dst = self.distributed_view(step.dst)
+        tensor_t = ir.RankedTensorType.get(
+            list(step.tile.extent), self.named_type(step.tile.elems.value)
+        )
+        indices = self._indices(step.tile)
+        moved = self.val(
+            ktdp.load(result=tensor_t, access_tile=self._tile(src, step.tile, indices))
+        )
+        ktdp.store(moved, self._tile(dst, step.tile, indices))
+
+    def distributed_view(self, view: DistributedView):
+        """``ktdp.construct_distributed_memory_view`` over every owner's share.
+
+        Each part is the share at the buffer's LX address in its owner's own
+        scratchpad -- ``ct_local`` with that core's ``ct_id`` -- whose
+        ``coordinate_set`` places it in the composed tensor.  The parts' memref
+        types carry their memory space, which is what tells otherwise identical
+        operands apart.
+        """
+        layout = view.buffer.layout
+        sizes = [int(e) for e in layout.extent]
+        strides = [int(st) for st in layout.strides]
+        elem_t = self.named_type(view.buffer.elems.storage)
+        base = self.bases[view.buffer.buf_id]
+        parts = []
+        for core, origin in view.origins:
+            space = ktdp.MemorySpaceAttr.get(ktdp.MemorySpaceKind.ct_local, core)
+            parts.append(
+                self.val(
+                    ktdp.construct_memory_view(
+                        result=ir.MemRefType.get(sizes, elem_t, memory_space=space),
+                        offset=base,
+                        sizes=[],
+                        strides=[],
+                        static_sizes=sizes,
+                        static_strides=strides,
+                        memory_space=space,
+                        coordinate_set=self.coord_set(sizes, origin),
+                    )
+                )
+            )
+        return self.val(
+            ktdp.construct_distributed_memory_view(
+                result=ir.MemRefType.get(list(view.extent), elem_t), memrefs=parts
             )
         )
 
@@ -3936,8 +4170,9 @@ class KtirBuilder:
     # -- attributes --------------------------------------------------------
 
     @staticmethod
-    def coord_set(sizes: Sequence[int]):
-        """Per-dim bounding integer set ``(0 <= d_i <= size_i - 1)`` as an attribute.
+    def coord_set(sizes: Sequence[int], origin: Sequence[int] | None = None):
+        """Per-dim bounding integer set ``(o_i <= d_i <= o_i + size_i - 1)`` as an
+        attribute, ``o`` being ``origin`` or zero.
 
         Built with ``ir.IntegerSet`` from ``AffineExpr`` constraints (no textual
         round-trip): for each dim ``i`` two inequalities ``d_i >= 0`` and
@@ -3948,12 +4183,17 @@ class KtirBuilder:
         exprs = []
         eq_flags: list[bool] = []
         for i, size in enumerate(sizes):
+            low = int(origin[i]) if origin is not None else 0
             dim = ir.AffineExpr.get_dim(i)
-            # d_i >= 0
-            exprs.append(dim)
+            # d_i - o_i >= 0
+            exprs.append(
+                ir.AffineExpr.get_add(dim, ir.AffineExpr.get_constant(-low))
+                if low
+                else dim
+            )
             eq_flags.append(False)
-            # -d_i + (size_i - 1) >= 0
-            bound = ir.AffineExpr.get_constant(int(size) - 1)
+            # -d_i + (o_i + size_i - 1) >= 0
+            bound = ir.AffineExpr.get_constant(low + int(size) - 1)
             neg_dim = ir.AffineExpr.get_mul(ir.AffineExpr.get_constant(-1), dim)
             exprs.append(ir.AffineExpr.get_add(neg_dim, bound))
             eq_flags.append(False)

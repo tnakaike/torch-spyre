@@ -477,6 +477,40 @@ module {
         self.assertIn("arith.remsi", second)
         self.assertIn("arith.divsi", second)
 
+    def test_an_lx_relayout_composes_both_sides(self):
+        """A relayout between two ops that divide differently: two composed
+        views, each over 32 cores' shares, and one load and one store between
+        them, unguarded."""
+        from test_ktir_validate import make_relayout_kernel
+
+        from torch_spyre._inductor.codegen.ktir import generate_ktir
+
+        emitted = generate_ktir("ktir_relayout", make_relayout_kernel())
+        self.assertEqual(emitted.count("construct_distributed_memory_view("), 2)
+        self.assertEqual(emitted.count("memory_space<ct_local, ct_id = 31>}"), 2)
+        self.assertNotIn("scf.if", emitted)
+        # The transfer: this core's 16 columns, from the source view into the
+        # destination view at the same coordinates.
+        lines = emitted.splitlines()
+        composed = [
+            line.split(" =")[0].strip()
+            for line in lines
+            if "construct_distributed_memory_view(" in line
+        ]
+        tiles = {
+            view: next(
+                line for line in lines if f"construct_access_tile {view}[" in line
+            )
+            for view in composed
+        }
+        for view, tile in tiles.items():
+            with self.subTest(view=view):
+                self.assertIn("!ktdp.access_tile<16x16x64xindex>", tile)
+        src_tile = tiles[composed[0]].split(" =")[0].strip()
+        dst_tile = tiles[composed[1]].split(" =")[0].strip()
+        self.assertRegex(emitted, rf"= ktdp\.load {src_tile} ")
+        self.assertRegex(emitted, rf"ktdp\.store %\w+, {dst_tile} ")
+
     def test_two_divided_symbols_read_the_id_as_mixed_radix(self):
         """``d0`` takes ``id % 2`` and ``d1`` takes ``id // 2`` of an 8-core grid,
         from the one tile id -- the spec's ``core_id_to_work_slice`` spelled out.

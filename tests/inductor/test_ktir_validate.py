@@ -43,10 +43,12 @@ from torch_spyre._inductor.codegen import ktir
 from torch_spyre._inductor.constants import MAX_POOL_SIZE_BYTES, STAGGERED_EAS
 from torch_spyre._inductor.core_mapping import derive_core_mapping
 from torch_spyre._inductor.op_spec import (
+    LX_RELAYOUT_INFO_KEY,
     CountSource,
     LoopSpec,
     OpSpec,
     TensorArg,
+    TensorWorkDivision,
     UnimplementedOp,
 )
 
@@ -208,6 +210,61 @@ def make_op_spec(
         tiled_symbols=tiled or [],
         tiled_symbol_trip_counts=trips or {},
     )
+
+
+def make_relayout_kernel(
+    *, src_owners: int = 32, dst_cores: int | None = None
+) -> list[OpSpec]:
+    """``exp`` into LX, an LX relayout, and ``exp`` out of LX, over 32 cores.
+
+    The shape the frontend gives a relayout between a producer and a consumer
+    that divide the work differently: the producer splits ``d0`` by 2 and ``d1``
+    by 16, the consumer splits ``d1`` by 32, and the relayout identity between
+    them carries the producer's ownership on its source (LX 0) and the
+    consumer's on its destination (LX byte 65536).
+
+    ``src_owners`` below 32 makes the source REPLICATED (fewer slices than
+    cores), and ``dst_cores`` gives the destination's ownership a different core
+    count -- both forms a later change supports.
+    """
+    d0, d1 = sympy.symbols("d0 d1")
+    producer = make_op_spec(
+        op="exp",
+        inputs=1,
+        names=["x", "t"],
+        allocations=[None, {"lx": 0}],
+        divisions={"d0": 2, "d1": 16},
+    )
+    relayout = make_op_spec(
+        op="identity",
+        inputs=1,
+        names=["t", "u"],
+        allocations=[{"lx": 0}, {"lx": 65536}],
+        divisions={"d1": 32},
+        op_info={LX_RELAYOUT_INFO_KEY: True},
+    )
+    source_map = dict(producer.core_id_to_work_slice)
+    source_slices = {d0: 2, d1: 16}
+    if src_owners != 32:
+        source_slices = {d1: src_owners}
+        source_map = {d1: sympy.sympify(f"Mod(core_id, {src_owners})")}
+    relayout.args[0].work_division = TensorWorkDivision(
+        source_slices, source_map, num_cores=32
+    )
+    relayout.args[1].work_division = TensorWorkDivision(
+        {d1: 32},
+        {d1: relayout.core_id_to_work_slice[d1]},
+        num_cores=dst_cores or 32,
+    )
+    consumer = make_op_spec(
+        op="exp",
+        inputs=1,
+        names=["u", "y"],
+        allocations=[{"lx": 65536}, None],
+        divisions={"d1": 32},
+        first_arg_index=1,
+    )
+    return [producer, relayout, consumer]
 
 
 def make_chained_op_specs(
@@ -980,6 +1037,68 @@ class TestWorkDivision(unittest.TestCase):
         with self.assertRaises(NotImplementedError) as ctx:
             ktir.build_kernel_plan([make_op_spec(divisions={"d2": 2})])
         self.assertIn("no device axis of the output", str(ctx.exception))
+
+
+class TestLxRelayout(unittest.TestCase):
+    """An LX relayout identity, planned as triton#245 composes it: the source and
+    the destination each a view over every owner's share, and every core moving
+    its own destination share between them."""
+
+    def setUp(self):
+        self.plan = ktir.build_kernel_plan(make_relayout_kernel())
+        self.step = self.plan.steps[1]
+
+    def test_the_relayout_is_a_stage_between_the_two_ops(self):
+        self.assertEqual(self.plan.grid, (32,))
+        self.assertIsInstance(self.step, ktir.RelayoutStep)
+        self.assertEqual([step.stage for step in self.plan.steps], [0, 1, 2])
+
+    def test_each_side_is_composed_from_its_owners_shares(self):
+        """The source is held as the producer wrote it, 8 rows by 32 columns per
+        core with ``d0`` fastest; the destination as the consumer reads it, 16
+        columns per core."""
+        src, dst = self.step.src, self.step.dst
+        self.assertEqual(src.extent, (16, 512, 64))
+        self.assertEqual(dst.extent, (16, 512, 64))
+        self.assertEqual(src.buffer.layout.extent, (8, 32, 64))
+        self.assertEqual(dst.buffer.layout.extent, (16, 16, 64))
+        self.assertEqual(
+            src.origins[:3], ((0, (0, 0, 0)), (1, (8, 0, 0)), (2, (0, 32, 0)))
+        )
+        self.assertEqual(dst.origins[1], (1, (0, 16, 0)))
+        self.assertEqual(dst.origins[31], (31, (0, 496, 0)))
+        # The shares sit at the relayout's LX addresses, in elements.
+        self.assertEqual(src.buffer.base_elements, 0)
+        self.assertEqual(dst.buffer.base_elements, 32768)
+
+    def test_every_core_moves_its_destination_share(self):
+        """The tile is the destination's share, placed by the destination's
+        ownership: 16 columns per core, from the tile id itself."""
+        self.assertEqual(self.step.tile.extent, (16, 16, 64))
+        self.assertEqual(self.step.tile.index_coeffs, ((0,), (16,), (0,)))
+        self.assertEqual(
+            self.step.divisions, (ktir.Division(symbol="d1", div=32, steps=()),)
+        )
+
+    def test_the_relayout_may_read_other_cores_slices(self):
+        """The producer and the relayout give the cores different slices, which a
+        hand-off between ordinary ops is refused for; the relayout's read goes
+        through the composed view, so it is not."""
+        producer, relayout, _ = make_relayout_kernel()
+        ktir._check_handoffs([producer, relayout], (32,))
+
+    def test_replicated_ownership_is_refused_for_now(self):
+        with self.assertRaises(NotImplementedError) as ctx:
+            ktir.build_kernel_plan(make_relayout_kernel(src_owners=16))
+        self.assertIn("replicated or partial ownership", str(ctx.exception))
+
+    def test_a_relayout_in_a_loop_is_refused(self):
+        producer, relayout, consumer = make_relayout_kernel()
+        with self.assertRaises(NotImplementedError) as ctx:
+            ktir.build_kernel_plan(
+                [producer, LoopSpec(count=2, body=[relayout]), consumer]
+            )
+        self.assertIn("relayout inside a loop", str(ctx.exception))
 
 
 class TestKernelPlan(unittest.TestCase):
