@@ -453,6 +453,30 @@ module {
         self.assertNotIn("get_compute_tile_id", emitted)
         self.assertEqual(emitted, TestKtirEmitter.EXPECTED_ADD_KTIR)
 
+    def test_each_stage_reads_its_own_cores_slices(self):
+        """Two ops of one kernel divided differently, each stage from its own tile
+        id: the first stage indexes by the id itself, the second by its
+        remainder and quotient."""
+        from torch_spyre._inductor.codegen.ktir import generate_ktir
+
+        emitted = generate_ktir(
+            "ktir_two_divisions",
+            [
+                make_op_spec(names=["a0", "a1", "b0"], divisions={"d1": 32}),
+                make_op_spec(
+                    names=["a2", "a3", "b1"],
+                    divisions={"d0": 2, "d1": 16},
+                    first_arg_index=3,
+                ),
+            ],
+        )
+        self.assertIn("attributes {grid = [32]}", emitted)
+        self.assertEqual(emitted.count("get_compute_tile_id"), 2)
+        first, second = emitted.split("linalg.add", 1)
+        self.assertNotIn("arith.remsi", first)
+        self.assertIn("arith.remsi", second)
+        self.assertIn("arith.divsi", second)
+
     def test_two_divided_symbols_read_the_id_as_mixed_radix(self):
         """``d0`` takes ``id % 2`` and ``d1`` takes ``id // 2`` of an 8-core grid,
         from the one tile id -- the spec's ``core_id_to_work_slice`` spelled out.

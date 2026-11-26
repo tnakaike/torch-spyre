@@ -642,10 +642,10 @@ class TestValidateRejections(unittest.TestCase):
     def test_empty_spec_list_rejected(self):
         self._rejects([], "no OpSpec to emit")
 
-    def test_mixed_work_division_rejected(self):
-        """Two ops in one kernel, two grids: there is only one grid to emit."""
+    def test_mixed_core_counts_rejected(self):
+        """Two ops in one kernel over 1 and 2 cores: there is only one grid to emit."""
         specs = [make_op_spec(), make_op_spec(divisions={"d1": 2})]
-        self._rejects(specs, "different work divisions")
+        self._rejects(specs, "different numbers of cores")
 
     def test_ragged_work_division_rejected(self):
         """A division that does not divide the axis evenly has no per-core tile."""
@@ -825,13 +825,13 @@ class TestWorkDivision(unittest.TestCase):
     def test_an_undivided_space_is_one_core(self):
         plan = ktir.build_kernel_plan([make_op_spec()])
         self.assertEqual(plan.grid, (1,))
-        self.assertEqual(plan.divisions, ())
+        self.assertEqual(plan.steps[0].divisions, ())
 
     def test_the_grid_is_the_product_of_the_divisions(self):
         plan = ktir.build_kernel_plan([make_op_spec(divisions={"d1": 32})])
         self.assertEqual(plan.grid, (32,))
         self.assertEqual(
-            plan.divisions, (ktir.Division(symbol="d1", div=32, steps=()),)
+            plan.steps[0].divisions, (ktir.Division(symbol="d1", div=32, steps=()),)
         )
 
     def test_two_divided_symbols_are_mixed_radix(self):
@@ -844,7 +844,7 @@ class TestWorkDivision(unittest.TestCase):
         plan = ktir.build_kernel_plan([make_op_spec(divisions={"d0": 2, "d1": 4})])
         self.assertEqual(plan.grid, (8,))
         self.assertEqual(
-            plan.divisions,
+            plan.steps[0].divisions,
             (
                 ktir.Division(symbol="d0", div=2, steps=(("rem", 2),)),
                 ktir.Division(symbol="d1", div=4, steps=(("div", 2),)),
@@ -869,7 +869,7 @@ class TestWorkDivision(unittest.TestCase):
             ]
         )
         self.assertEqual(
-            plan.divisions,
+            plan.steps[0].divisions,
             (
                 ktir.Division(symbol="d0", div=2, steps=(("div", 4),)),
                 ktir.Division(symbol="d1", div=4, steps=(("rem", 4),)),
@@ -896,7 +896,7 @@ class TestWorkDivision(unittest.TestCase):
             ]
         )
         self.assertEqual(
-            plan.divisions,
+            plan.steps[0].divisions,
             (
                 ktir.Division(symbol="d0", div=2, steps=(("rem", 2),)),
                 ktir.Division(symbol="d1", div=2, steps=(("div", 4),)),
@@ -923,8 +923,35 @@ class TestWorkDivision(unittest.TestCase):
             ktir.build_kernel_plan([spec])
         self.assertIn("not Mod or floor division", str(ctx.exception))
 
+    def test_ops_with_no_buffer_between_them_divide_differently(self):
+        """Each op carries its own divisions; the kernel only shares the grid.
+
+        The ops of a kernel may split their work differently -- a relayout sits
+        between two that do -- and each stage reads its own cores' slices.  What
+        they must agree on is how many cores there are.
+        """
+        first = make_op_spec(names=["a0", "a1", "b0"], divisions={"d1": 32})
+        second = make_op_spec(
+            names=["a2", "a3", "b1"],
+            divisions={"d0": 2, "d1": 16},
+            first_arg_index=3,
+        )
+        plan = ktir.build_kernel_plan([first, second])
+        self.assertEqual(plan.grid, (32,))
+        self.assertEqual(
+            [step.divisions for step in plan.steps],
+            [
+                (ktir.Division(symbol="d1", div=32, steps=()),),
+                (
+                    ktir.Division(symbol="d0", div=2, steps=(("rem", 2),)),
+                    ktir.Division(symbol="d1", div=16, steps=(("div", 2),)),
+                ),
+            ],
+        )
+
     def test_ops_that_give_a_core_different_slices_are_refused(self):
-        """The same divisions, assigned in opposite orders by the two ops."""
+        """A buffer handed between two ops that assign the same divisions in
+        opposite orders: a core would read a slice another core wrote."""
         first, second = make_chained_op_specs(divisions={"d0": 2, "d1": 4})
         second.core_id_to_work_slice = {
             sympy.Symbol("d0"): sympy.sympify("Mod(floor(core_id/4), 2)"),
@@ -2430,17 +2457,23 @@ class TestPlanFusionStructure(FusionCase):
         self.assertIsInstance(result.body, list)
         self.assertIsInstance(result.body[0].body, list)
 
-    def test_a_divided_pair_plans_because_fusion_precedes_the_grid(self):
-        """DECISION: fuse on the first line of ``add_specs``, before the grid."""
+    def test_a_divided_pair_plans_because_fusion_precedes_the_handoffs(self):
+        """DECISION: fuse on the first line of ``add_specs``, before the checks.
+
+        The two specs of an absmax pair name their divisions in different symbol
+        namespaces, so unfused the pair hands a buffer between two ops that give
+        the cores different slices -- self-contradictory right up until the fusion
+        deletes one of them.
+        """
         pair = make_absmax_pair(row_division=32)
         with self.assertRaises(NotImplementedError) as ctx:
-            ktir._divisions(pair)
-        self.assertIn("different work divisions", str(ctx.exception))
+            ktir._check_handoffs(pair, (32,))
+        self.assertIn("different slices", str(ctx.exception))
 
         plan = ktir.build_kernel_plan(pair)
         self.assertEqual(plan.grid, (32,))
         self.assertEqual(
-            plan.divisions, (ktir.Division(symbol="e1", div=32, steps=()),)
+            plan.steps[0].divisions, (ktir.Division(symbol="e1", div=32, steps=()),)
         )
         self.assertEqual([step.op for step in plan.steps], ["absmax"])
 

@@ -280,9 +280,9 @@ class Division:
 
     A division is the outermost kind of level there is.  Where a ``Level``'s
     index comes from an ``scf.for``, a division's comes from this core's place in
-    the grid, so the two differ only in where the index value is read, and the
-    plan carries them in one ordered list (divisions first, outermost) whose
-    coefficients ``Access.index_coeffs`` holds.
+    the grid, so the two differ only in where the index value is read, and a
+    step's accesses hold the coefficients of both in one ordered list (its
+    divisions first, outermost) in ``Access.index_coeffs``.
 
     Which slice a core takes is the frontend's decision, not this emitter's:
     ``OpSpec.core_id_to_work_slice`` gives it as an expression in ``core_id``,
@@ -474,6 +474,12 @@ class ComputeStep:
     record stays hashable and frozen like every other field, and empty for every
     op that is a pure function of its operands, which is almost all of them.
 
+    ``divisions`` is how THIS op divides its work across the cores
+    (``_op_divisions``), outermost-first: the levels its accesses'
+    ``index_coeffs`` start with.  Per step and not per kernel, because the ops of
+    one kernel may divide their work differently; the builder reads each core's
+    slice of them at the head of the stage.
+
     ``stage`` is this step's position in the kernel's stage order, counted over
     the whole step tree (loop bodies included) by ``KernelPlan._stages``.  One
     compute is one stage, which is the backend's own granularity: one compute
@@ -489,6 +495,7 @@ class ComputeStep:
     out_buf_id: str
     store: bool
     stage: int = 0
+    divisions: tuple[Division, ...] = ()
     reduce_dims: tuple[int, ...] = ()
     indexing: Indexing | None = None
     attrs: tuple[tuple[str, float], ...] = ()
@@ -1454,78 +1461,109 @@ class PlanOptions:
     frontend_pool_allocation: bool = False
 
 
-def _divisions(specs: Sequence[Any]) -> tuple[list[Any], tuple[Division, ...]]:
-    """``(symbols, divisions)``: the core grid the spec tree asks for.
+def _op_divisions(spec: OpSpec) -> tuple[list[Any], tuple[Division, ...]]:
+    """``(symbols, divisions)``: how one op divides its work across the cores.
 
     Read from ``OpSpec.iteration_space``, whose per-symbol work division is what
-    ``work_division.py`` decided from ``config.sencores`` -- so the grid is a fact
+    ``work_division.py`` decided from ``config.sencores`` -- so the split is a fact
     of the contract, the same one the SDSC path reads as its work slices, rather
     than a core count this emitter takes on the side.  Nothing else here reads
-    ``config``.
+    ``config``.  The symbols come back outermost-first, so a division's
+    coefficients prepend to the loop levels'.
 
-    Every op in one kernel must ask for the same division: they share one grid,
-    and one core runs one instance of the whole body.  The symbols come back
-    outermost-first, so a division's coefficients prepend to the loop levels'.
+    Per op, not per kernel: the ops of one kernel may divide their work
+    differently -- a relayout sits between a producer and a consumer exactly
+    because they do -- and each stage reads its own cores' slices.  What they share
+    is the grid, which ``_grid`` checks.
 
-    Which slice each core takes is read from ``OpSpec.core_id_to_work_slice``,
-    as the SDSC path reads it, and every op must give each core the same slices:
-    a core runs every stage, so a value one stage leaves in a core's own memory
-    is only there for the next stage if both stages gave that core the same
-    slice.  The frontend builds the mapping and checks that it gives each core
-    one slice, so this only reads it.
+    Which slice each core takes is read from ``OpSpec.core_id_to_work_slice``, as
+    the SDSC path reads it.  The frontend builds the mapping and checks that it
+    gives each core one slice, so this only reads it.
     """
-    op_specs = list(_op_specs(specs))
-    if not op_specs:
-        return [], ()
-
-    def divided_of(spec: OpSpec) -> list[tuple[Any, int]]:
-        return [
-            (symbol, int(div))
-            for symbol, (_range, div) in spec.iteration_space.items()
-            if int(div) > 1
-        ]
-
-    divided = divided_of(op_specs[0])
-    for spec in op_specs[1:]:
-        if divided_of(spec) != divided:
-            raise NotImplementedError(
-                "OpSpec->KTIR: the ops in this kernel ask for different work "
-                "divisions, so they cannot share one grid; mixed work division "
-                "within a kernel is not supported"
-            )
+    divided = [
+        (symbol, int(div))
+        for symbol, (_range, div) in spec.iteration_space.items()
+        if int(div) > 1
+    ]
     if not divided:
         return [], ()
     total = functools.reduce(lambda a, d: a * d[1], divided, 1)
-
-    mappings = []
-    for spec in op_specs:
-        if spec.core_id_to_work_slice is None:
-            raise NotImplementedError(
-                f"OpSpec->KTIR: {spec.op!r} divides its work across {total} cores "
-                "but carries no core_id_to_work_slice, which says which slice each "
-                "core takes"
-            )
-        mappings.append(spec.core_id_to_work_slice)
-    for spec, mapping in zip(op_specs[1:], mappings[1:]):
-        if not core_mappings_equal(mapping, mappings[0], total):
-            raise NotImplementedError(
-                f"OpSpec->KTIR: {spec.op!r} gives the cores different slices of "
-                f"its work than {op_specs[0].op!r} does, so a core would read a "
-                "slice another stage did not leave it; a kernel whose ops assign "
-                "cores differently is not supported"
-            )
-
-    by_name = {str(symbol): expr for symbol, expr in mappings[0].items()}
+    mapping = spec.core_id_to_work_slice
+    if mapping is None:
+        raise NotImplementedError(
+            f"OpSpec->KTIR: {spec.op!r} divides its work across {total} cores "
+            "but carries no core_id_to_work_slice, which says which slice each "
+            "core takes"
+        )
+    by_name = {str(symbol): expr for symbol, expr in mapping.items()}
     divisions = []
     for symbol, div in divided:
         if str(symbol) not in by_name:
             raise NotImplementedError(
-                f"OpSpec->KTIR: {op_specs[0].op!r} divides {symbol} but its "
+                f"OpSpec->KTIR: {spec.op!r} divides {symbol} but its "
                 "core_id_to_work_slice gives no slice for it"
             )
         steps = _core_index_steps(sympy.sympify(by_name[str(symbol)]), total)
         divisions.append(Division(symbol=str(symbol), div=div, steps=steps))
     return [symbol for symbol, _div in divided], tuple(divisions)
+
+
+def _grid(specs: Sequence[Any]) -> tuple[int, ...]:
+    """The kernel's one grid: the number of cores every op divides its work over.
+
+    A kernel runs one instance of its whole body per core, so its ops may divide
+    their work differently but not over different numbers of cores.
+    """
+    totals = {
+        functools.reduce(lambda a, d: a * d.div, _op_divisions(spec)[1], 1)
+        for spec in _op_specs(specs)
+    }
+    if len(totals) > 1:
+        raise NotImplementedError(
+            "OpSpec->KTIR: the ops in this kernel divide their work across "
+            f"different numbers of cores ({sorted(totals)}), so they cannot share "
+            "one grid"
+        )
+    return (totals.pop(),) if totals else (1,)
+
+
+def _check_handoffs(specs: Sequence[Any], grid: tuple[int, ...]) -> None:
+    """Every buffer one op leaves for a later op of the kernel is read by the
+    cores that wrote it.
+
+    A core runs every stage, so the slice of a buffer one stage wrote on a core
+    is the slice the next stage finds there -- in the core's own scratchpad for an
+    LX buffer, and with no order between the cores' stages for an HBM one.  The
+    reader has to take the same slice, so the two ops have to give every core the
+    same slice of their work.  Two ops with no buffer between them may divide
+    their work differently.
+    """
+    total = grid[0]
+    writers: dict[str, OpSpec] = {}
+    for spec in _op_specs(specs):
+        # The arg roles read directly (``_roles``), since only which buffer an
+        # op writes matters here, not its arity.
+        roles = _roles(spec)
+        if roles is None:
+            continue
+        out, inputs = roles
+        for arg in inputs:
+            writer = writers.get(buf_id(arg))
+            if writer is None:
+                continue
+            if total > 1 and not core_mappings_equal(
+                spec.core_id_to_work_slice or {},
+                writer.core_id_to_work_slice or {},
+                total,
+            ):
+                raise NotImplementedError(
+                    f"OpSpec->KTIR: {spec.op!r} reads {arg.name!r}, which "
+                    f"{writer.op!r} writes, but gives the cores different slices "
+                    "of its work, so a core would read a slice another core wrote; "
+                    "a kernel that hands a buffer between ops that assign cores "
+                    "differently is not supported"
+                )
+        writers[buf_id(out)] = spec
 
 
 _CORE_ID = "core_id"
@@ -1652,9 +1690,6 @@ class KernelPlan:
     def __init__(self, options: PlanOptions | None = None) -> None:
         self.options = options or PlanOptions()
         self.grid: tuple[int, ...] = (1,)
-        self.divisions: tuple[Division, ...] = ()
-        self._symbols: list[Any] = []  # the divided symbols, outermost-first
-        self._divisors: dict = {}
         self.buffers: dict[str, Buffer] = {}
         # buf_ids a plan-time fusion deleted the producer of, but that are still
         # declared as parameters -- see ``add_specs``.  No access is ever built
@@ -1736,12 +1771,9 @@ class KernelPlan:
         self.pool_slot = self.pool_slot or (
             _uses_hbm_pool(specs) and self.options.frontend_pool_allocation
         )
-        # FIRST, and before ``_divisions``: fusing first is what makes the grid a
-        # fact about the ops the kernel actually runs.  ``_divisions`` insists every
-        # op ask for the same division, and the two specs of an absmax pair name
-        # theirs in different symbol namespaces, so a divided pair is
-        # self-contradictory right up until the fusion deletes one of them.  The
-        # result is held, so ``_stages`` walks the same vector ``_divisions`` saw.
+        # FIRST, and before ``_grid``: fusing first is what makes the grid a fact
+        # about the ops the kernel actually runs.  The result is held, so
+        # ``_stages`` walks the same vector ``_grid`` saw.
         specs, dropped = apply_plan_fusions(specs)
         for arg in dropped:
             link = buf_id(arg)
@@ -1760,17 +1792,12 @@ class KernelPlan:
                 bake_addresses=self.options.bake_addresses,
                 frontend_pool_allocation=self.options.frontend_pool_allocation,
             )
-        self._symbols, self.divisions = _divisions(specs)
-        self._divisors = {
-            symbol: division.div
-            for symbol, division in zip(self._symbols, self.divisions, strict=True)
-        }
-        cores = 1
-        for division in self.divisions:
-            cores *= division.div
-        self.grid = (cores,)
+        self.grid = _grid(specs)
         self._next_stage = 0
         self.steps = self._stages(specs, ())
+        # After the stages, which refuse an op they cannot plan with the reason
+        # that op has.
+        _check_handoffs(specs, self.grid)
         self._check_owned_buffers(self.steps)
 
     def _check_owned_buffers(self, steps: Sequence[Step]) -> None:
@@ -1960,6 +1987,11 @@ class KernelPlan:
                 # the lane axis is reduced on the way in and kept on the way out.
                 indexing = Indexing(iters=iters, maps=(in_map, out_map))
         levels = _levels(spec, loops)
+        symbols, divisions = _op_divisions(spec)
+        divisors = {
+            symbol: division.div
+            for symbol, division in zip(symbols, divisions, strict=True)
+        }
         broadcast = False
         if not spec.is_reduction:
             # A read of a statistic is squeezed the way its PRODUCER's output was,
@@ -2036,6 +2068,8 @@ class KernelPlan:
             access = self._access_of(
                 arg,
                 levels,
+                symbols,
+                divisors,
                 head=_reads_stick_head(arg),
                 unfused=position in recipe.unfused,
             )
@@ -2072,8 +2106,8 @@ class KernelPlan:
         # output access's index: an LX output is each core's own share, so its
         # access has no core offset although the cores still write different
         # elements.
-        _, division_rows = _divide(out, self._symbols, self._divisors)
-        for level, division in enumerate(self.divisions):
+        _, division_rows = _divide(out, symbols, divisors)
+        for level, division in enumerate(divisions):
             if not any(division_rows[level]):
                 raise NotImplementedError(
                     f"OpSpec->KTIR: work division splits {division.symbol} across "
@@ -2095,6 +2129,7 @@ class KernelPlan:
             out=accesses[buf_id(out)],
             out_buf_id=buf_id(out),
             stage=stage,
+            divisions=divisions,
             reduce_dims=reduce_dims,
             indexing=indexing,
             attrs=attrs,
@@ -2112,6 +2147,8 @@ class KernelPlan:
         self,
         arg: TensorArg,
         levels: Sequence[Level],
+        symbols: Sequence[Any],
+        divisors: dict,
         *,
         head: bool = False,
         unfused: bool = False,
@@ -2137,8 +2174,8 @@ class KernelPlan:
         plain element type although the buffer holds fused statistics -- the mean
         out of the head of a pair's stick, as ``f16``.
         """
-        # The divisions are the outermost levels, so their steps come first.
-        extent, rows = _divide(arg, self._symbols, self._divisors)
+        # The op's divisions are the outermost levels, so their steps come first.
+        extent, rows = _divide(arg, symbols, divisors)
         if lx_address_of(arg) is not None:
             # An LX buffer is PER CORE: LX planning sizes it to one core's share
             # (``size_per_core``) and places that share at the same address in
@@ -2506,8 +2543,8 @@ def apply_plan_fusions(
 ) -> tuple[tuple[Any, ...], tuple[TensorArg, ...]]:
     """``specs`` with every table match collapsed, and every arg thereby orphaned.
 
-    Recurses into ``LoopSpec`` bodies because ``_divisions`` reads every op at
-    every depth (``_op_specs``) and this runs before it.
+    Recurses into ``LoopSpec`` bodies because ``_grid`` reads every op at every
+    depth (``_op_specs``) and this runs before it.
 
     Matching is POSITIONAL and adjacent, which is what the vector is: a linear
     step order the emitted kernel executes in sequence.  A dataflow matcher
@@ -2948,8 +2985,10 @@ class ScopeStack:
 
     Pushed and popped by ``KtirBuilder.emit`` via ``with``.  A base frame is
     always present so values produced at function level have somewhere to live.
-    It carries the core portions, if the kernel is work-divided: those are the
-    outermost levels, in scope for the whole body and not tied to any loop.
+    It carries the core portions of the stage being emitted, if its op is
+    work-divided: those are the outermost levels, not tied to any loop, and each
+    stage sets its own (``set_cores``) because the ops of a kernel may divide their
+    work differently.
     """
 
     def __init__(self) -> None:
@@ -2958,9 +2997,9 @@ class ScopeStack:
         # frame, none for a plain value scope.
         self._frames: list[tuple[list, dict[str, Any]]] = [([], {})]
 
-    def bind_ivs(self, ivs: Sequence) -> None:
-        """Give the current frame these level indices (the base frame's cores)."""
-        self._frames[-1][0].extend(ivs)
+    def set_cores(self, portions: Sequence) -> None:
+        """Make ``portions`` the outermost levels: this stage's core portions."""
+        self._frames[0][0][:] = list(portions)
 
     @contextlib.contextmanager
     def scope(self, iv: Any = None) -> Iterator[None]:
@@ -2985,8 +3024,8 @@ class ScopeStack:
 
         What ``Access.index_coeffs`` is zipped against: one coefficient per
         enclosing level, in the same order the plan derived them -- the core
-        portions of the work divisions first, then one induction variable per
-        enclosing loop.
+        portions of this stage's work divisions first, then one induction variable
+        per enclosing loop.
         """
         return [iv for ivs, _ in self._frames for iv in ivs]
 
@@ -3143,7 +3182,6 @@ class KtirBuilder:
                 self.block_args = list(block.arguments)
                 with ir.InsertionPoint(block):
                     self.c0 = self.icst_index(0)
-                    self.env.bind_ivs(self.core_portions())
                     pool_base = None
                     for position, slot in enumerate(slots):
                         if slot.kind is SlotKind.POOL:
@@ -3189,25 +3227,30 @@ class KtirBuilder:
         finally:
             self._stack.close()
 
-    def core_portions(self) -> list:
-        """This core's index along each division, outermost-first.
+    def core_portions(self, divisions: Sequence[Division]) -> list:
+        """This core's index along each of ``divisions``, outermost-first.
 
         One ``ktdp.get_compute_tile_id`` -- the flat grid index -- taken through
         each division's ``steps``, the frontend's ``core_id_to_work_slice`` as the
         plan read it.  A single divided symbol uses the id itself and the
         undivided case emits nothing at all.
 
+        Emitted per stage, at its head, from that stage's own divisions: two ops
+        of one kernel may give a core different slices, and each stage reads only
+        its own.  Two stages that divide alike repeat the same few ops; nothing
+        here merges them, so each stage reads on its own.
+
         The division and remainder are signed, as Triton's are. The id is never
         negative, so the two forms agree, and dbo-opt works out each core's offset
         into a symbolic start address only through the signed ones.
         """
-        if not self.plan.divisions:
+        if not divisions:
             return []
         # A result *list*: the op is variadic in the bindings, single-result here.
         tile_id = self.val(ktdp.get_compute_tile_id([self.index_t]))
         ops = {"div": arith.DivSIOp, "rem": arith.RemSIOp}
         portions = []
-        for division in self.plan.divisions:
+        for division in divisions:
             index = tile_id
             for kind, by in division.steps:
                 index = self.val(ops[kind](index, self.icst_index(by)))
@@ -3275,6 +3318,8 @@ class KtirBuilder:
         # surface from: an op with two spellings would otherwise get the default
         # one here and a body the surface below does not fit.
         arm = self.RECIPES[step.op].arm(step.dtype, broadcast=step.broadcast)
+        # This stage's core portions, the outermost levels its accesses index by.
+        self.env.set_cores(self.core_portions(step.divisions))
         ins = [self.operand(buf_id, access, step.stage) for buf_id, access in step.ins]
         match step.surface:
             case Surface.BARE:
