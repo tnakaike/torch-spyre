@@ -486,6 +486,11 @@ class ComputeStep:
     one kernel may divide their work differently; the builder reads each core's
     slice of them at the head of the stage.
 
+    ``cores`` is how many cores this op runs on.  Fewer than the kernel's grid
+    means only cores ``0 .. cores - 1`` run the stage, under an ``scf.if`` on the
+    tile id; the downstream compiler is assumed to accept that branch, since the
+    alternative is a kernel per core count, as the SDSC path splits them.
+
     ``stage`` is this step's position in the kernel's stage order, counted over
     the whole step tree (loop bodies included) by ``KernelPlan._stages``.  One
     compute is one stage, which is the backend's own granularity: one compute
@@ -502,6 +507,7 @@ class ComputeStep:
     store: bool
     stage: int = 0
     divisions: tuple[Division, ...] = ()
+    cores: int = 1
     reduce_dims: tuple[int, ...] = ()
     indexing: Indexing | None = None
     attrs: tuple[tuple[str, float], ...] = ()
@@ -1567,19 +1573,22 @@ def _op_divisions(spec: OpSpec) -> tuple[list[Any], tuple[Division, ...]]:
 
 
 def _grid(specs: Sequence[Any]) -> tuple[int, ...]:
-    """The kernel's one grid: the number of cores every op divides its work over.
+    """The kernel's one grid: the most cores any of its ops runs on.
 
-    A kernel runs one instance of its whole body per core, so its ops may divide
-    their work differently but not over different numbers of cores.
+    A kernel runs one instance of its whole body per core.  An op that divides
+    its work over fewer cores runs on the first of them only (``ComputeStep.cores``),
+    so its core count has to divide the grid, as the SDSC path requires of a
+    tensor's.
     """
     totals = {_core_count(spec) for spec in _op_specs(specs)}
-    if len(totals) > 1:
+    grid = max(totals, default=1)
+    if any(grid % total for total in totals):
         raise NotImplementedError(
-            "OpSpec->KTIR: the ops in this kernel divide their work across "
-            f"different numbers of cores ({sorted(totals)}), so they cannot share "
-            "one grid"
+            "OpSpec->KTIR: the ops in this kernel run on "
+            f"{sorted(totals)} cores, and not every count divides the "
+            f"{grid}-core grid"
         )
-    return (totals.pop(),) if totals else (1,)
+    return (grid,)
 
 
 def _core_count(spec: OpSpec) -> int:
@@ -1607,6 +1616,11 @@ def _reads_its_share(
     columns, for its left operand) and still read the whole share on each core.
     """
     core_id = sympy.Symbol(_CORE_ID)
+    held_on = ownership.physical_core_count
+    if _core_count(reader) > held_on:
+        # Cores past the holders hold no share to read.
+        return False
+    total = min(total, held_on)
     used = {
         symbol
         for coordinate in arg.device_coordinates
@@ -2070,6 +2084,14 @@ class KernelPlan:
                 raise NotImplementedError(
                     f"OpSpec->KTIR: unexpected spec entry {type(entry).__name__}"
                 )
+            if entry.completed_producer_cores:
+                # The cores that ran a producer, when they are not simply the
+                # first ones: a guard on the tile id cannot pick them out.
+                raise NotImplementedError(
+                    f"OpSpec->KTIR: {entry.op!r} names the cores its producer ran "
+                    f"on ({list(entry.completed_producer_cores)}); an op whose "
+                    "cores are not the first ones of the grid is not supported"
+                )
             if is_lx_relayout_identity(entry.op, entry.args, entry.op_info):
                 stage = self._next_stage
                 self._next_stage += 1
@@ -2294,6 +2316,7 @@ class KernelPlan:
             out_buf_id=buf_id(out),
             stage=stage,
             divisions=divisions,
+            cores=functools.reduce(lambda a, d: a * d.div, divisions, 1),
             reduce_dims=reduce_dims,
             indexing=indexing,
             attrs=attrs,
@@ -2375,16 +2398,15 @@ class KernelPlan:
         owners = functools.reduce(
             lambda a, n: a * int(n), ownership.work_slices.values(), 1
         )
-        if cores != total:
+        if total % cores:
             raise NotImplementedError(
                 f"OpSpec->KTIR: {arg.name!r} of an LX relayout is held on {cores} "
-                f"cores of a {total}-core grid; ownership on fewer cores than the "
-                "kernel's is not supported yet"
+                f"cores, which does not divide the {total}-core grid"
             )
-        if owners != total and not copies_allowed:
+        if owners != cores and not copies_allowed:
             raise NotImplementedError(
                 f"OpSpec->KTIR: the source {arg.name!r} of an LX relayout is held "
-                f"as {owners} slices on {total} cores; a replicated source is not "
+                f"as {owners} slices on {cores} cores; a replicated source is not "
                 "supported"
             )
         symbols = [
@@ -2399,15 +2421,18 @@ class KernelPlan:
             symbol: sympy.sympify(ownership.core_id_to_work_slice[symbol])
             for symbol in symbols
         }
+        # Held on the first ``cores`` cores, which may be fewer than the grid's:
+        # only they have a part.  The rest compose nothing, and their move lands
+        # nowhere (a store into a composed view lands only in a held part).
         held = [
             tuple(int(slices[symbol].subs(core_id, core)) for symbol in symbols)
-            for core in range(total)
+            for core in range(cores)
         ]
         # The copy each core holds: its rank among the cores holding its slice.
         holders: dict[tuple[int, ...], list[int]] = {}
         for core, at in enumerate(held):
             holders.setdefault(at, []).append(core)
-        copies = total // owners if owners else 1
+        copies = cores // owners if owners else 1
         if any(len(group) != copies for group in holders.values()):
             raise NotImplementedError(
                 f"OpSpec->KTIR: {arg.name!r} of an LX relayout has slices held by "
@@ -3624,7 +3649,11 @@ class KtirBuilder:
                 with self.counted_loop(step.trip) as iv, self.env.scope(iv=iv):
                     self.emit(step.body)
             elif isinstance(step, ComputeStep):
-                self.compute(step)
+                if step.cores < self.plan.grid[0]:
+                    with self.on_first_cores(step.cores):
+                        self.compute(step)
+                else:
+                    self.compute(step)
             elif isinstance(step, RelayoutStep):
                 self.relayout(step)
             else:
@@ -3634,6 +3663,22 @@ class KtirBuilder:
                 raise AssertionError(  # noqa: TRY004
                     f"unplanned step {type(step).__name__}"
                 )
+
+    @contextlib.contextmanager
+    def on_first_cores(self, cores: int) -> Iterator[None]:
+        """Emit the body under ``scf.if`` on ``tile id < cores``.
+
+        For a stage whose op runs on fewer cores than the kernel's grid.  The
+        branch is assumed to be accepted downstream (``ComputeStep.cores``).
+        """
+        tile_id = self.val(ktdp.get_compute_tile_id([self.index_t]))
+        first = self.val(
+            arith.CmpIOp(arith.CmpIPredicate.slt, tile_id, self.icst_index(cores))
+        )
+        if_op = scf.IfOp(first)
+        with ir.InsertionPoint(if_op.then_block):
+            yield
+            scf.YieldOp([])
 
     def compute(self, step: ComputeStep) -> None:
         """Read the operands, emit the planned surface, dispose of the result.

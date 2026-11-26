@@ -213,7 +213,11 @@ def make_op_spec(
 
 
 def make_relayout_kernel(
-    *, src_owners: int = 32, dst_slices: int = 32, dst_cores: int | None = None
+    *,
+    src_owners: int = 32,
+    src_cores: int | None = None,
+    dst_slices: int = 32,
+    dst_cores: int | None = None,
 ) -> list[OpSpec]:
     """``exp`` into LX, an LX relayout, and ``exp`` out of LX, over 32 cores.
 
@@ -227,7 +231,8 @@ def make_relayout_kernel(
     cores), and ``dst_slices`` below 32 the destination: ``d1`` in that many
     slices, ``Mod(core_id, dst_slices)``, so the cores ``dst_slices`` apart hold
     copies of one share.  ``dst_cores`` gives the destination's ownership a
-    different core count.  The consumer reads the destination as the
+    different core count, and ``src_cores`` holds the source as ``d1`` in that
+    many slices on that many cores, the first of the grid.  The consumer reads the destination as the
     unreplicated relayout leaves it, so with ``dst_slices`` below 32 only the
     relayout itself is meant to be planned (``plan_relayout_alone``).
     """
@@ -252,8 +257,11 @@ def make_relayout_kernel(
     if src_owners != 32:
         source_slices = {d1: src_owners}
         source_map = {d1: sympy.sympify(f"Mod(core_id, {src_owners})")}
+    if src_cores is not None:
+        source_slices = {d1: src_cores}
+        source_map = {d1: sympy.sympify(f"Mod(core_id, {src_cores})")}
     relayout.args[0].work_division = TensorWorkDivision(
-        source_slices, source_map, num_cores=32
+        source_slices, source_map, num_cores=src_cores or 32
     )
     relayout.args[1].work_division = TensorWorkDivision(
         {d1: dst_slices},
@@ -712,10 +720,22 @@ class TestValidateRejections(unittest.TestCase):
     def test_empty_spec_list_rejected(self):
         self._rejects([], "no OpSpec to emit")
 
-    def test_mixed_core_counts_rejected(self):
-        """Two ops in one kernel over 1 and 2 cores: there is only one grid to emit."""
-        specs = [make_op_spec(), make_op_spec(divisions={"d1": 2})]
-        self._rejects(specs, "different numbers of cores")
+    def test_core_counts_that_do_not_divide_the_grid_rejected(self):
+        """An op on 3 cores and one on 4: the grid is 4, which 3 does not divide."""
+        specs = [
+            make_op_spec(
+                names=["a0", "a1", "b0"], size=[12, 512, 64], divisions={"d0": 3}
+            ),
+            make_op_spec(
+                names=["a2", "a3", "b1"], divisions={"d1": 4}, first_arg_index=3
+            ),
+        ]
+        self._rejects(specs, "not every count divides")
+
+    def test_an_op_naming_its_producers_cores_rejected(self):
+        spec = make_op_spec(divisions={"d1": 2})
+        spec.completed_producer_cores = (1, 3)
+        self._rejects([spec], "names the cores its producer ran on")
 
     def test_ragged_work_division_rejected(self):
         """A division that does not divide the axis evenly has no per-core tile."""
@@ -1019,6 +1039,33 @@ class TestWorkDivision(unittest.TestCase):
             ],
         )
 
+    def test_the_grid_is_the_most_cores_any_op_runs_on(self):
+        """An op on 2 cores beside one on 32: the grid is 32, and the first op's
+        stage runs on its 2 cores only."""
+        plan = ktir.build_kernel_plan(
+            [
+                make_op_spec(names=["a0", "a1", "b0"], divisions={"d1": 2}),
+                make_op_spec(
+                    names=["a2", "a3", "b1"], divisions={"d1": 32}, first_arg_index=3
+                ),
+            ]
+        )
+        self.assertEqual(plan.grid, (32,))
+        self.assertEqual([step.cores for step in plan.steps], [2, 32])
+
+    def test_a_buffer_from_fewer_cores_to_more_is_refused(self):
+        """A buffer the 2-core op writes and the 32-core op reads: the cores past
+        the first two would read slices no core of theirs wrote."""
+        specs = [
+            make_op_spec(names=["a0", "a1", "t"], divisions={"d1": 2}),
+            make_op_spec(
+                names=["t", "a2", "b1"], divisions={"d1": 32}, first_arg_index=3
+            ),
+        ]
+        with self.assertRaises(NotImplementedError) as ctx:
+            ktir.build_kernel_plan(specs)
+        self.assertIn("different slices", str(ctx.exception))
+
     def test_ops_that_give_a_core_different_slices_are_refused(self):
         """A buffer handed between two ops that assign the same divisions in
         opposite orders: a core would read a slice another core wrote."""
@@ -1159,6 +1206,16 @@ class TestLxRelayout(unittest.TestCase):
             core_map={"d0": "Mod(floor(core_id/2), 2)", "d1": "Mod(core_id, 2)"},
         )
         self.assertFalse(ktir._reads_its_share(swapped, arg, ownership, 4))
+
+    def test_a_source_held_on_fewer_cores_is_composed_from_them(self):
+        """The source on 2 cores of a 32-core grid, as a producer that ran on 2
+        cores leaves it: the source view has their two parts only, and every
+        core still moves its own destination share."""
+        _, relayout, _ = make_relayout_kernel(src_cores=2)
+        step = plan_relayout_alone(relayout).steps[0]
+        self.assertEqual(step.src.extent, (16, 512, 64))
+        self.assertEqual(step.src.origins, ((0, (0, 0, 0)), (1, (0, 256, 0))))
+        self.assertEqual(len(step.dst.origins), 32)
 
     def test_a_replicated_source_is_refused(self):
         with self.assertRaises(NotImplementedError) as ctx:

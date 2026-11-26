@@ -543,6 +543,28 @@ module {
         self.assertIn(f"{src_view}[%c0, ", load_tile)
         self.assertNotIn(f"{dst_view}[%c0, ", store_tile)
 
+    def test_an_op_on_fewer_cores_runs_under_a_guard(self):
+        """An op on 2 cores of a 32-core grid: its stage is an ``scf.if`` on the
+        tile id below 2, and the 32-core op beside it is not guarded."""
+        from torch_spyre._inductor.codegen.ktir import generate_ktir
+
+        emitted = generate_ktir(
+            "ktir_guarded",
+            [
+                make_op_spec(names=["a0", "a1", "b0"], divisions={"d1": 2}),
+                make_op_spec(
+                    names=["a2", "a3", "b1"], divisions={"d1": 32}, first_arg_index=3
+                ),
+            ],
+        )
+        self.assertIn("attributes {grid = [32]}", emitted)
+        self.assertEqual(emitted.count("scf.if"), 1)
+        self.assertRegex(emitted, r"arith\.cmpi slt, %\w+, %c2\b")
+        after_guard = emitted.split("scf.if", 1)[1]
+        guarded, rest = after_guard.split("\n    }\n", 1)
+        self.assertEqual(guarded.count("linalg.add"), 1)
+        self.assertEqual(rest.count("linalg.add"), 1)
+
     def test_two_divided_symbols_read_the_id_as_mixed_radix(self):
         """``d0`` takes ``id % 2`` and ``d1`` takes ``id // 2`` of an 8-core grid,
         from the one tile id -- the spec's ``core_id_to_work_slice`` spelled out.
