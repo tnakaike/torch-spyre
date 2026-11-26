@@ -578,10 +578,12 @@ class RelayoutStep:
     scratchpad, and the load feeding it reads from whichever cores hold the
     source of that share.
 
-    ``tile`` is the per-core share of the destination, whose ``index_coeffs``
-    place it in the composed space from this core's slices of ``divisions`` (the
-    destination's ownership).  The same tile indexes both views, since source
-    and destination are one tensor in one device layout.
+    ``src_tile`` and ``dst_tile`` are the per-core share of the destination,
+    placed from this core's slices of ``divisions`` (the destination's
+    ownership): in the source view at the share's own coordinates, and in the
+    destination view at this core's copy of it.  They differ only where several
+    cores hold one destination slice, whose copies the destination view lays
+    apart along dimension 0 (``divisions`` then ends with the copy index).
 
     ``ins``, ``out``, ``out_buf_id``, ``store`` and ``stage`` mean what they mean
     on a ``ComputeStep``, so the checks that walk the steps read a relayout as
@@ -590,7 +592,8 @@ class RelayoutStep:
 
     src: DistributedView
     dst: DistributedView
-    tile: Access
+    src_tile: Access
+    dst_tile: Access
     ins: tuple[tuple[str, Access], ...]
     out: Access
     out_buf_id: str
@@ -1569,10 +1572,7 @@ def _grid(specs: Sequence[Any]) -> tuple[int, ...]:
     A kernel runs one instance of its whole body per core, so its ops may divide
     their work differently but not over different numbers of cores.
     """
-    totals = {
-        functools.reduce(lambda a, d: a * d.div, _op_divisions(spec)[1], 1)
-        for spec in _op_specs(specs)
-    }
+    totals = {_core_count(spec) for spec in _op_specs(specs)}
     if len(totals) > 1:
         raise NotImplementedError(
             "OpSpec->KTIR: the ops in this kernel divide their work across "
@@ -1580,6 +1580,54 @@ def _grid(specs: Sequence[Any]) -> tuple[int, ...]:
             "one grid"
         )
     return (totals.pop(),) if totals else (1,)
+
+
+def _core_count(spec: OpSpec) -> int:
+    """How many cores ``spec`` divides its work over.
+
+    An LX relayout's iteration space states only how many slices its
+    destination has, which replicated ownership makes fewer than the cores; the
+    cores are its destination ownership's.
+    """
+    if is_lx_relayout_identity(spec.op, spec.args, spec.op_info):
+        ownership = spec.args[-1].work_division
+        assert ownership is not None, "a certified relayout carries its ownership"
+        return ownership.physical_core_count
+    return functools.reduce(lambda a, d: a * d.div, _op_divisions(spec)[1], 1)
+
+
+def _reads_its_share(
+    reader: OpSpec, arg: TensorArg, ownership: Any, total: int
+) -> bool:
+    """Whether every core's slice of ``arg`` under ``reader`` is the share
+    ``ownership`` gives that core.
+
+    Asked of the symbols that address ``arg`` only: a reader may divide its work
+    further along symbols the buffer does not depend on (a matmul's output
+    columns, for its left operand) and still read the whole share on each core.
+    """
+    core_id = sympy.Symbol(_CORE_ID)
+    used = {
+        symbol
+        for coordinate in arg.device_coordinates
+        for symbol in sympy.sympify(coordinate).free_symbols
+    }
+    mapping = reader.core_id_to_work_slice or {}
+    for symbol in used:
+        _range, reader_div = reader.iteration_space.get(symbol, (None, 1))
+        owned_div = int(ownership.work_slices.get(symbol, 1))
+        if int(reader_div) != owned_div:
+            return False
+        if owned_div == 1:
+            continue
+        held = sympy.sympify(ownership.core_id_to_work_slice[symbol])
+        read = sympy.sympify(mapping.get(symbol, 0))
+        if any(
+            int(held.subs(core_id, core)) != int(read.subs(core_id, core))
+            for core in range(total)
+        ):
+            return False
+    return True
 
 
 def _check_handoffs(specs: Sequence[Any], grid: tuple[int, ...]) -> None:
@@ -1609,6 +1657,18 @@ def _check_handoffs(specs: Sequence[Any], grid: tuple[int, ...]) -> None:
         for arg in inputs:
             writer = writers.get(buf_id(arg))
             if writer is None or relayout:
+                continue
+            if is_lx_relayout_identity(writer.op, writer.args, writer.op_info):
+                # A relayout's destination is held as its ownership says, so the
+                # reader is asked about that, not about the relayout's iteration.
+                ownership = writer.args[-1].work_division
+                if total > 1 and not _reads_its_share(spec, arg, ownership, total):
+                    raise NotImplementedError(
+                        f"OpSpec->KTIR: {spec.op!r} reads {arg.name!r}, the "
+                        "destination of an LX relayout, but not as the relayout "
+                        "left it: some core's slice of it is not the share that "
+                        "core holds"
+                    )
                 continue
             if total > 1 and not core_mappings_equal(
                 spec.core_id_to_work_slice or {},
@@ -1730,6 +1790,46 @@ class ParamSlot:
 
     kind: SlotKind
     buffer: Buffer | None = None
+
+
+@dataclasses.dataclass(frozen=True)
+class _OwnedView:
+    """One side of a relayout, planned: its composed view, its ownership as
+    divisions (the copy index last, where several cores hold one slice), the
+    per-core share's extent, and one row per division placing the share
+    (``slice_rows`` the same without the copy's)."""
+
+    view: DistributedView
+    divisions: tuple[Division, ...]
+    extent: tuple[int, ...]
+    rows: list
+    slice_rows: list
+
+
+def _copy_index_steps(
+    arg: TensorArg, copy_of: Sequence[int], copies: int
+) -> tuple[tuple[str, int], ...]:
+    """The copy index as tile-id steps: ``(id // q) % copies``, smallest ``q``.
+
+    The rank of each core among the cores holding its slice is a fact of the
+    ownership, not a formula it states, so it is matched against this one form;
+    the remainder is left out where ``id // q`` stays below ``copies`` on every
+    core.  Any other arrangement of the copies is refused.
+    """
+    total = len(copy_of)
+    for q in range(1, total + 1):
+        if all((core // q) % copies == copy_of[core] for core in range(total)):
+            steps: list[tuple[str, int]] = []
+            if q > 1:
+                steps.append(("div", q))
+            if (total - 1) // q >= copies:
+                steps.append(("rem", copies))
+            return tuple(steps)
+    raise NotImplementedError(
+        f"OpSpec->KTIR: the cores holding copies of {arg.name!r} are not ordered "
+        "as (core // q) % copies for any q; that arrangement of copies is not "
+        "supported"
+    )
 
 
 class KernelPlan:
@@ -2211,53 +2311,81 @@ class KernelPlan:
         self, spec: OpSpec, loops: Sequence[LoopSpec], stage: int
     ) -> RelayoutStep:
         """An LX relayout identity: the source and destination, each composed
-        from its ownership, and the tile each core moves.
+        from its ownership, and the tiles each core moves between them.
 
         Each side's ownership is its ``TensorArg.work_division``, in the op's
         iteration symbols: which slice of each divided symbol every core holds.
         A part's origin is its owner's slices times the per-core step along each
         device axis, the same rows an ordinary access is placed by, so the parts
         tile the tensor as the frontend divided it.
+
+        Every core moves its own destination share: it loads the share's
+        coordinates from the source view and stores at its own part of the
+        destination view.  The two differ only where several cores hold one
+        destination slice, whose copies the destination view lays apart.
         """
         if loops:
             raise NotImplementedError(
                 "OpSpec->KTIR: an LX relayout inside a loop is not supported yet"
             )
         source, destination = spec.args
-        src, _src_divisions, _src_tile = self._owned_view(spec, source)
-        dst, divisions, tile = self._owned_view(spec, destination)
-        src_access = dataclasses.replace(tile, buffer=src.buffer)
-        dst_access = dataclasses.replace(tile, buffer=dst.buffer)
+        src = self._owned_view(spec, source, copies_allowed=False)
+        dst = self._owned_view(spec, destination, copies_allowed=True)
+        elems = dst.view.buffer.elems
+        whole = Layout(extent=dst.view.extent, strides=())
+        # The source tile has no copy to skip: it reads the share's own
+        # coordinates, so its row for the copy level, if any, is zero.
+        copy_level = len(dst.rows) - len(dst.slice_rows)
+        src_rows = [*dst.slice_rows, *[tuple(0 for _ in dst.extent)] * copy_level]
+        src_tile = _access(
+            source, dst.extent, src_rows, whole, elems, buffer=src.view.buffer
+        )
+        dst_tile = _access(
+            destination, dst.extent, dst.rows, whole, elems, buffer=dst.view.buffer
+        )
         return RelayoutStep(
-            src=src,
-            dst=dst,
-            tile=tile,
-            ins=((buf_id(source), src_access),),
-            out=dst_access,
+            src=src.view,
+            dst=dst.view,
+            src_tile=src_tile,
+            dst_tile=dst_tile,
+            ins=((buf_id(source), src_tile),),
+            out=dst_tile,
             out_buf_id=buf_id(destination),
             stage=stage,
-            divisions=divisions,
+            divisions=dst.divisions,
         )
 
     def _owned_view(
-        self, spec: OpSpec, arg: TensorArg
-    ) -> tuple[DistributedView, tuple[Division, ...], Access]:
-        """``arg`` composed from its owners, its ownership as divisions, and one
-        owner's share as a tile placed by them."""
+        self, spec: OpSpec, arg: TensorArg, *, copies_allowed: bool
+    ) -> _OwnedView:
+        """``arg`` composed from its owners, with its ownership as divisions.
+
+        Where several cores hold one slice -- a replicated destination, every
+        core of a group keeping the same share -- each holder gets a COPY, and
+        the copies are laid apart along dimension 0, in ascending core order: a
+        composed view needs its parts disjoint, and nothing reads the destination
+        as one tensor, so any one rule will do and this is the one the Triton
+        lowering uses.  The copy a core holds is then one more division, its
+        index from the tile id, stepping one whole tensor along dimension 0.
+        """
         ownership = arg.work_division
         assert ownership is not None, "a certified relayout carries both ownerships"
         total = self.grid[0]
+        cores = ownership.physical_core_count
         owners = functools.reduce(
             lambda a, n: a * int(n), ownership.work_slices.values(), 1
         )
-        if ownership.physical_core_count != total or owners != total:
-            # Several cores holding one slice (replication), or fewer cores than
-            # the kernel's, need the parts laid out differently.
+        if cores != total:
             raise NotImplementedError(
-                f"OpSpec->KTIR: {arg.name!r} of an LX relayout is held as "
-                f"{owners} slices on {ownership.physical_core_count} cores of a "
-                f"{total}-core grid; replicated or partial ownership is not "
-                "supported yet"
+                f"OpSpec->KTIR: {arg.name!r} of an LX relayout is held on {cores} "
+                f"cores of a {total}-core grid; ownership on fewer cores than the "
+                "kernel's is not supported yet"
+            )
+        if owners != total and not copies_allowed:
+            raise NotImplementedError(
+                f"OpSpec->KTIR: the source {arg.name!r} of an LX relayout is held "
+                f"as {owners} slices on {total} cores; a replicated source is not "
+                "supported"
             )
         symbols = [
             symbol
@@ -2271,26 +2399,56 @@ class KernelPlan:
             symbol: sympy.sympify(ownership.core_id_to_work_slice[symbol])
             for symbol in symbols
         }
-        origins = []
-        for core in range(total):
-            at = [int(slices[symbol].subs(core_id, core)) for symbol in symbols]
-            origins.append(
-                (
-                    core,
-                    tuple(
-                        sum(row[axis] * index for row, index in zip(rows, at))
-                        for axis in range(len(extent))
-                    ),
-                )
+        held = [
+            tuple(int(slices[symbol].subs(core_id, core)) for symbol in symbols)
+            for core in range(total)
+        ]
+        # The copy each core holds: its rank among the cores holding its slice.
+        holders: dict[tuple[int, ...], list[int]] = {}
+        for core, at in enumerate(held):
+            holders.setdefault(at, []).append(core)
+        copies = total // owners if owners else 1
+        if any(len(group) != copies for group in holders.values()):
+            raise NotImplementedError(
+                f"OpSpec->KTIR: {arg.name!r} of an LX relayout has slices held by "
+                "differing numbers of cores, so its copies cannot tile one view"
             )
-        divisions = tuple(
+        copy_of = [holders[at].index(core) for core, at in enumerate(held)]
+        whole = [_static(size) for size in arg.device_size]
+        slab = int(whole[0])
+        origins = tuple(
+            (
+                core,
+                tuple(
+                    sum(row[axis] * index for row, index in zip(rows, at))
+                    + (copy_of[core] * slab if axis == 0 else 0)
+                    for axis in range(len(extent))
+                ),
+            )
+            for core, at in enumerate(held)
+        )
+        divisions = [
             Division(
                 symbol=str(symbol),
                 div=divisors[symbol],
                 steps=_core_index_steps(slices[symbol], total),
             )
             for symbol in symbols
-        )
+        ]
+        slice_rows = list(rows)
+        if copies > 1:
+            divisions.append(
+                Division(
+                    symbol="copy",
+                    div=copies,
+                    steps=_copy_index_steps(arg, copy_of, copies),
+                )
+            )
+            rows = [
+                *rows,
+                tuple(slab if axis == 0 else 0 for axis in range(len(extent))),
+            ]
+            whole[0] = slab * copies
         # The share, as an ordinary LX access views it: the per-core extent at
         # the share's address, which every part of the composed view repeats.
         share = dataclasses.replace(arg, device_size=list(extent))
@@ -2304,10 +2462,16 @@ class KernelPlan:
             frontend_pool_allocation=self.options.frontend_pool_allocation,
         )
         self.buffers.setdefault(buf_id(arg), buffer)
-        whole = tuple(_static(size) for size in arg.device_size)
-        view = DistributedView(buffer=buffer, extent=whole, origins=tuple(origins))
-        tile = _access(arg, extent, rows, Layout(extent=whole, strides=()), elems)
-        return view, divisions, tile
+        view = DistributedView(
+            buffer=buffer, extent=tuple(int(w) for w in whole), origins=origins
+        )
+        return _OwnedView(
+            view=view,
+            divisions=tuple(divisions),
+            extent=tuple(extent),
+            rows=rows,
+            slice_rows=slice_rows,
+        )
 
     def _access_of(
         self,
@@ -3633,13 +3797,12 @@ class KtirBuilder:
         src = self.distributed_view(step.src)
         dst = self.distributed_view(step.dst)
         tensor_t = ir.RankedTensorType.get(
-            list(step.tile.extent), self.named_type(step.tile.elems.value)
+            list(step.src_tile.extent), self.named_type(step.src_tile.elems.value)
         )
-        indices = self._indices(step.tile)
-        moved = self.val(
-            ktdp.load(result=tensor_t, access_tile=self._tile(src, step.tile, indices))
-        )
-        ktdp.store(moved, self._tile(dst, step.tile, indices))
+        src_tile = self._tile(src, step.src_tile, self._indices(step.src_tile))
+        moved = self.val(ktdp.load(result=tensor_t, access_tile=src_tile))
+        dst_tile = self._tile(dst, step.dst_tile, self._indices(step.dst_tile))
+        ktdp.store(moved, dst_tile)
 
     def distributed_view(self, view: DistributedView):
         """``ktdp.construct_distributed_memory_view`` over every owner's share.

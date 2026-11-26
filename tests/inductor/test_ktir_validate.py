@@ -213,7 +213,7 @@ def make_op_spec(
 
 
 def make_relayout_kernel(
-    *, src_owners: int = 32, dst_cores: int | None = None
+    *, src_owners: int = 32, dst_slices: int = 32, dst_cores: int | None = None
 ) -> list[OpSpec]:
     """``exp`` into LX, an LX relayout, and ``exp`` out of LX, over 32 cores.
 
@@ -224,8 +224,12 @@ def make_relayout_kernel(
     consumer's on its destination (LX byte 65536).
 
     ``src_owners`` below 32 makes the source REPLICATED (fewer slices than
-    cores), and ``dst_cores`` gives the destination's ownership a different core
-    count -- both forms a later change supports.
+    cores), and ``dst_slices`` below 32 the destination: ``d1`` in that many
+    slices, ``Mod(core_id, dst_slices)``, so the cores ``dst_slices`` apart hold
+    copies of one share.  ``dst_cores`` gives the destination's ownership a
+    different core count.  The consumer reads the destination as the
+    unreplicated relayout leaves it, so with ``dst_slices`` below 32 only the
+    relayout itself is meant to be planned (``plan_relayout_alone``).
     """
     d0, d1 = sympy.symbols("d0 d1")
     producer = make_op_spec(
@@ -240,7 +244,7 @@ def make_relayout_kernel(
         inputs=1,
         names=["t", "u"],
         allocations=[{"lx": 0}, {"lx": 65536}],
-        divisions={"d1": 32},
+        divisions={"d1": dst_slices},
         op_info={LX_RELAYOUT_INFO_KEY: True},
     )
     source_map = dict(producer.core_id_to_work_slice)
@@ -252,8 +256,8 @@ def make_relayout_kernel(
         source_slices, source_map, num_cores=32
     )
     relayout.args[1].work_division = TensorWorkDivision(
-        {d1: 32},
-        {d1: relayout.core_id_to_work_slice[d1]},
+        {d1: dst_slices},
+        {d1: sympy.sympify(f"Mod(core_id, {dst_slices})")},
         num_cores=dst_cores or 32,
     )
     consumer = make_op_spec(
@@ -265,6 +269,15 @@ def make_relayout_kernel(
         first_arg_index=1,
     )
     return [producer, relayout, consumer]
+
+
+def plan_relayout_alone(relayout: OpSpec, grid: int = 32) -> ktir.KernelPlan:
+    """A plan of the relayout stage alone, past the kernel-level checks (which
+    want a consumer for its LX destination)."""
+    plan = ktir.KernelPlan()
+    plan.grid = (grid,)
+    plan.steps = (plan._relayout_step(relayout, (), 0),)
+    return plan
 
 
 def make_chained_op_specs(
@@ -1072,10 +1085,13 @@ class TestLxRelayout(unittest.TestCase):
         self.assertEqual(dst.buffer.base_elements, 32768)
 
     def test_every_core_moves_its_destination_share(self):
-        """The tile is the destination's share, placed by the destination's
-        ownership: 16 columns per core, from the tile id itself."""
-        self.assertEqual(self.step.tile.extent, (16, 16, 64))
-        self.assertEqual(self.step.tile.index_coeffs, ((0,), (16,), (0,)))
+        """The tiles are the destination's share, placed by the destination's
+        ownership: 16 columns per core, from the tile id itself, and at the same
+        coordinates in both views when nothing is replicated."""
+        for tile in (self.step.src_tile, self.step.dst_tile):
+            with self.subTest(buffer=tile.buffer.buf_id):
+                self.assertEqual(tile.extent, (16, 16, 64))
+                self.assertEqual(tile.index_coeffs, ((0,), (16,), (0,)))
         self.assertEqual(
             self.step.divisions, (ktir.Division(symbol="d1", div=32, steps=()),)
         )
@@ -1087,10 +1103,67 @@ class TestLxRelayout(unittest.TestCase):
         producer, relayout, _ = make_relayout_kernel()
         ktir._check_handoffs([producer, relayout], (32,))
 
-    def test_replicated_ownership_is_refused_for_now(self):
+    def test_a_replicated_destination_lays_its_copies_along_dim_0(self):
+        """``d1`` in 16 slices on 32 cores: cores 16 apart hold copies of one
+        share.  The destination view lays the copies along dimension 0 in
+        ascending core order -- core 16's share sits one whole tensor below
+        core 0's -- and the copy each core holds is one more division, the tile
+        id over 16, stepping 16 rows."""
+        _, relayout, _ = make_relayout_kernel(dst_slices=16)
+        step = plan_relayout_alone(relayout).steps[0]
+        self.assertEqual(step.dst.extent, (32, 512, 64))
+        self.assertEqual(step.dst.buffer.layout.extent, (16, 32, 64))
+        origins = dict(step.dst.origins)
+        self.assertEqual(origins[0], (0, 0, 0))
+        self.assertEqual(origins[1], (0, 32, 0))
+        self.assertEqual(origins[16], (16, 0, 0))
+        self.assertEqual(origins[17], (16, 32, 0))
+        self.assertEqual(
+            step.divisions,
+            (
+                ktir.Division(symbol="d1", div=16, steps=(("rem", 16),)),
+                ktir.Division(symbol="copy", div=2, steps=(("div", 16),)),
+            ),
+        )
+        # The load reads the share's own coordinates; the store skips the copy.
+        self.assertEqual(step.src_tile.index_coeffs, ((0, 0), (32, 0), (0, 0)))
+        self.assertEqual(step.dst_tile.index_coeffs, ((0, 16), (32, 0), (0, 0)))
+
+    def test_the_copy_index_is_matched_to_one_form(self):
+        """``(core // q) % copies`` with the smallest ``q``, the remainder left
+        out where the quotient stays below the copy count."""
+        arg = make_op_spec().args[0]
+        by_group = [core // 4 for core in range(32)]  # Mod(core_id, 4) holders
+        self.assertEqual(ktir._copy_index_steps(arg, by_group, 8), (("div", 4),))
+        interleaved = [core % 2 for core in range(32)]  # floor(core_id / 2) holders
+        self.assertEqual(ktir._copy_index_steps(arg, interleaved, 2), (("rem", 2),))
+        with self.assertRaises(NotImplementedError) as ctx:
+            ktir._copy_index_steps(arg, [0, 1, 1, 0], 2)
+        self.assertIn("not ordered", str(ctx.exception))
+
+    def test_a_reader_may_divide_further_along_symbols_the_buffer_skips(self):
+        """A reader of a relayout's destination is asked about the symbols that
+        address the buffer only: dividing ``d1`` as well, which the buffer does
+        not depend on, still reads the whole share on each core."""
+        d0, d1, d2 = sympy.symbols("d0:3")
+        ownership = TensorWorkDivision(
+            {d0: 2}, {d0: sympy.sympify("Mod(core_id, 2)")}, num_cores=4
+        )
+        reader = make_op_spec(divisions={"d0": 2, "d1": 2})
+        arg = dataclasses.replace(
+            reader.args[0], device_size=[16, 64], device_coordinates=[d0, d2]
+        )
+        self.assertTrue(ktir._reads_its_share(reader, arg, ownership, 4))
+        swapped = make_op_spec(
+            divisions={"d0": 2, "d1": 2},
+            core_map={"d0": "Mod(floor(core_id/2), 2)", "d1": "Mod(core_id, 2)"},
+        )
+        self.assertFalse(ktir._reads_its_share(swapped, arg, ownership, 4))
+
+    def test_a_replicated_source_is_refused(self):
         with self.assertRaises(NotImplementedError) as ctx:
             ktir.build_kernel_plan(make_relayout_kernel(src_owners=16))
-        self.assertIn("replicated or partial ownership", str(ctx.exception))
+        self.assertIn("a replicated source is not supported", str(ctx.exception))
 
     def test_a_relayout_in_a_loop_is_refused(self):
         producer, relayout, consumer = make_relayout_kernel()

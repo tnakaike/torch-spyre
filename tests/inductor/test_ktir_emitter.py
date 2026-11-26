@@ -511,6 +511,38 @@ module {
         self.assertRegex(emitted, rf"= ktdp\.load {src_tile} ")
         self.assertRegex(emitted, rf"ktdp\.store %\w+, {dst_tile} ")
 
+    def test_a_replicated_destination_stores_at_its_copy(self):
+        """Copies of one share laid along dimension 0: the destination view is
+        twice the tensor, core 16's part sits 16 rows down, and the store's row
+        is the copy index (tile id over 16) times 16 where the load's is 0."""
+        from test_ktir_validate import make_relayout_kernel, plan_relayout_alone
+
+        from torch_spyre._inductor.codegen.ktir import KtirBuilder
+
+        _, relayout, _ = make_relayout_kernel(dst_slices=16)
+        plan = plan_relayout_alone(relayout)
+        b = KtirBuilder.create(plan)
+        with b.open_kernel("ktir_relayout_copies"):
+            b.emit(plan.steps)
+        emitted = b.finish()
+        lines = emitted.splitlines()
+        composed = [
+            line for line in lines if "construct_distributed_memory_view(" in line
+        ]
+        self.assertTrue(composed[0].endswith(": memref<16x512x64xf16>"), composed[0])
+        self.assertTrue(composed[1].endswith(": memref<32x512x64xf16>"), composed[1])
+        self.assertRegex(emitted, r"arith\.divsi %\w+, %c16\w*")
+        src_view = composed[0].split(" =")[0].strip()
+        dst_view = composed[1].split(" =")[0].strip()
+        load_tile = next(
+            line for line in lines if f"construct_access_tile {src_view}[" in line
+        )
+        store_tile = next(
+            line for line in lines if f"construct_access_tile {dst_view}[" in line
+        )
+        self.assertIn(f"{src_view}[%c0, ", load_tile)
+        self.assertNotIn(f"{dst_view}[%c0, ", store_tile)
+
     def test_two_divided_symbols_read_the_id_as_mixed_radix(self):
         """``d0`` takes ``id % 2`` and ``d1`` takes ``id // 2`` of an 8-core grid,
         from the one tile id -- the spec's ``core_id_to_work_slice`` spelled out.
