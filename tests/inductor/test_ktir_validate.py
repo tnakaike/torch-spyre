@@ -2710,14 +2710,13 @@ class TestPlanFusionStructure(FusionCase):
         """DECISION: fuse on the first line of ``add_specs``, before the checks.
 
         The two specs of an absmax pair name their divisions in different symbol
-        namespaces, so unfused the pair hands a buffer between two ops that give
-        the cores different slices -- self-contradictory right up until the fusion
-        deletes one of them.
+        namespaces (``d1`` and ``e1``).  The hand-off check compares the buffer
+        axis by axis, not the two ops' symbols, so the unfused pair already passes
+        it -- both divide the rows by 32 the same way, and every core reads what it
+        wrote -- and the fused plan keeps the fused op's division.
         """
         pair = make_absmax_pair(row_division=32)
-        with self.assertRaises(NotImplementedError) as ctx:
-            ktir._check_handoffs(pair, (32,))
-        self.assertIn("different slices", str(ctx.exception))
+        ktir._check_handoffs(pair, (32,))
 
         plan = ktir.build_kernel_plan(pair)
         self.assertEqual(plan.grid, (32,))
@@ -3281,7 +3280,12 @@ class TestEmissionCannotRefuse(unittest.TestCase):
 
 
 def make_matmul_spec(
-    *, batched: bool = False, cores: int = 32, k_split: int = 1, dtype=FP16
+    *,
+    batched: bool = False,
+    cores: int = 32,
+    k_split: int = 1,
+    dtype=FP16,
+    allocations: list | None = None,
 ) -> OpSpec:
     """``a @ b`` as the frontend projects it, divided over ``cores`` cores.
 
@@ -3322,6 +3326,7 @@ def make_matmul_spec(
         coords_per_arg=coords,
         space=space,
         dtype=dtype,
+        allocations=allocations,
     )
 
 
@@ -3384,6 +3389,45 @@ class TestMatmulPlan(unittest.TestCase):
             ktir.build_kernel_plan(
                 [make_matmul_spec(cores=1, dtype=DataFormats.IEEE_FP32)]
             )
+
+    def test_a_matmul_hands_its_result_to_an_op_dividing_it_the_same_way(self):
+        """The matmul's core map also names K (``c2: 0``), which no core owns and
+        the buffer does not depend on; the hand-off compares the buffer's axes,
+        so the extra symbol is not a difference.  (mlp's gate -> silu.)"""
+        matmul = make_matmul_spec(allocations=[None, None, {"lx": 0}])
+        m, n = sympy.symbols("c0 c1")
+        out_coords = [sympy.floor(n / 64), m, sympy.Mod(n, 64)]
+        silu = make_op_spec(
+            "silu",
+            inputs=1,
+            names=["buf0", "buf1"],
+            size=[8, 256, 64],
+            coords_per_arg=[out_coords, out_coords],
+            allocations=[{"lx": 0}, None],
+            space={m: (256, 8), n: (512, 4)},
+            first_arg_index=2,
+        )
+        self.assertIn(sympy.Symbol("c2"), matmul.core_id_to_work_slice)
+        self.assertNotIn(sympy.Symbol("c2"), silu.core_id_to_work_slice)
+        plan = ktir.build_kernel_plan([matmul, silu])
+        self.assertEqual(len(plan.steps), 2)
+
+    def test_a_reader_taking_other_slices_is_still_refused(self):
+        matmul = make_matmul_spec(allocations=[None, None, {"lx": 0}])
+        m, n = sympy.symbols("c0 c1")
+        out_coords = [sympy.floor(n / 64), m, sympy.Mod(n, 64)]
+        silu = make_op_spec(
+            "silu",
+            inputs=1,
+            names=["buf0", "buf1"],
+            size=[8, 256, 64],
+            coords_per_arg=[out_coords, out_coords],
+            allocations=[{"lx": 0}, None],
+            space={m: (256, 4), n: (512, 8)},
+            first_arg_index=2,
+        )
+        with self.assertRaisesRegex(NotImplementedError, "different slices"):
+            ktir.build_kernel_plan([matmul, silu])
 
     def test_the_recipe_contracts_and_reduces(self):
         recipe = ktir.KtirBuilder.RECIPES["batchmatmul"]

@@ -1787,6 +1787,57 @@ def _reads_its_share(
     return True
 
 
+def _axis_slices(spec: OpSpec, arg: TensorArg, total: int) -> list[tuple] | None:
+    """Per device axis of ``arg``: how many slices ``spec`` cuts it into, and
+    which slice each of the first ``total`` cores takes.  ``None`` if an axis
+    mixes symbols, which this does not compare."""
+    core_id = sympy.Symbol(_CORE_ID)
+    mapping = spec.core_id_to_work_slice or {}
+    slices: list[tuple[int, tuple[int, ...]]] = []
+    for coordinate in arg.device_coordinates:
+        symbols = sympy.sympify(coordinate).free_symbols
+        if len(symbols) > 1:
+            return None
+        if not symbols:
+            slices.append((1, ()))
+            continue
+        [symbol] = symbols
+        _range, div = spec.iteration_space.get(symbol, (None, 1))
+        if int(div) == 1:
+            slices.append((1, ()))
+            continue
+        owner = sympy.sympify(mapping.get(symbol, 0))
+        slices.append(
+            (int(div), tuple(int(owner.subs(core_id, c)) for c in range(total)))
+        )
+    return slices
+
+
+def _same_slices(
+    writer: OpSpec, written: TensorArg, reader: OpSpec, read: TensorArg, total: int
+) -> bool:
+    """Whether every core reads, under ``reader``, the slice of a buffer it wrote
+    under ``writer``.
+
+    Compared axis by axis of the buffer, not symbol by symbol of the two ops: the
+    ops name their iteration symbols independently, and an op may carry symbols
+    the buffer does not depend on -- a matmul's contracted one, owned by no core
+    -- which a whole-mapping comparison would count as a difference.  Falls back
+    to that whole-mapping comparison when the two args do not describe the buffer
+    axis for axis.
+    """
+    if len(written.device_coordinates) == len(read.device_coordinates):
+        left = _axis_slices(writer, written, total)
+        right = _axis_slices(reader, read, total)
+        if left is not None and right is not None:
+            return left == right
+    return core_mappings_equal(
+        reader.core_id_to_work_slice or {},
+        writer.core_id_to_work_slice or {},
+        total,
+    )
+
+
 def _check_handoffs(specs: Sequence[Any], grid: tuple[int, ...]) -> None:
     """Every buffer one op leaves for a later op of the kernel is read by the
     cores that wrote it.
@@ -1800,6 +1851,8 @@ def _check_handoffs(specs: Sequence[Any], grid: tuple[int, ...]) -> None:
     """
     total = grid[0]
     writers: dict[str, OpSpec] = {}
+    # The arg each writer wrote, which describes the buffer in its symbols.
+    written: dict[str, TensorArg] = {}
     for spec in _op_specs(specs):
         # The arg roles read directly (``_roles``), since only which buffer an
         # op writes matters here, not its arity.
@@ -1827,10 +1880,8 @@ def _check_handoffs(specs: Sequence[Any], grid: tuple[int, ...]) -> None:
                         "core holds"
                     )
                 continue
-            if total > 1 and not core_mappings_equal(
-                spec.core_id_to_work_slice or {},
-                writer.core_id_to_work_slice or {},
-                total,
+            if total > 1 and not _same_slices(
+                writer, written[buf_id(arg)], spec, arg, total
             ):
                 raise NotImplementedError(
                     f"OpSpec->KTIR: {spec.op!r} reads {arg.name!r}, which "
@@ -1840,6 +1891,7 @@ def _check_handoffs(specs: Sequence[Any], grid: tuple[int, ...]) -> None:
                     "differently is not supported"
                 )
         writers[buf_id(out)] = spec
+        written[buf_id(out)] = out
 
 
 _CORE_ID = "core_id"
