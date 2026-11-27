@@ -1053,31 +1053,57 @@ class TestWorkDivision(unittest.TestCase):
         self.assertEqual(plan.grid, (32,))
         self.assertEqual([step.cores for step in plan.steps], [2, 32])
 
-    def test_a_buffer_from_fewer_cores_to_more_is_refused(self):
-        """A buffer the 2-core op writes and the 32-core op reads: the cores past
-        the first two would read slices no core of theirs wrote."""
-        specs = [
-            make_op_spec(names=["a0", "a1", "t"], divisions={"d1": 2}),
-            make_op_spec(
-                names=["t", "a2", "b1"], divisions={"d1": 32}, first_arg_index=3
-            ),
-        ]
-        with self.assertRaises(NotImplementedError) as ctx:
-            ktir.build_kernel_plan(specs)
-        self.assertIn("different slices", str(ctx.exception))
+    def test_an_lx_buffer_from_fewer_cores_to_more_is_refused(self):
+        """An LX buffer the 2-core op writes and the 32-core op reads: the cores
+        past the first two would read their own scratchpads, which hold none of
+        it."""
 
-    def test_ops_that_give_a_core_different_slices_are_refused(self):
-        """A buffer handed between two ops that assign the same divisions in
-        opposite orders: a core would read a slice another core wrote."""
-        first, second = make_chained_op_specs(divisions={"d0": 2, "d1": 4})
-        second.core_id_to_work_slice = {
-            sympy.Symbol("d0"): sympy.sympify("Mod(floor(core_id/4), 2)"),
-            sympy.Symbol("d1"): sympy.sympify("Mod(core_id, 4)"),
-            sympy.Symbol("d2"): sympy.Integer(0),
-        }
+        def specs(link):
+            return [
+                make_op_spec(
+                    names=["a0", "a1", "t"],
+                    divisions={"d1": 2},
+                    allocations=[None, None, link],
+                ),
+                make_op_spec(
+                    names=["t", "a2", "b1"],
+                    divisions={"d1": 32},
+                    allocations=[link, None, None],
+                    first_arg_index=2 if link else 3,
+                ),
+            ]
+
         with self.assertRaises(NotImplementedError) as ctx:
-            ktir.build_kernel_plan([first, second])
+            ktir.build_kernel_plan(specs({"lx": 0}))
         self.assertIn("different slices", str(ctx.exception))
+        # The same hand-off through HBM is an ordinary read of global memory.
+        self.assertEqual(len(ktir.build_kernel_plan(specs(None)).steps), 2)
+
+    def test_ops_that_give_a_core_different_slices_of_an_lx_buffer_are_refused(
+        self,
+    ):
+        """An LX buffer handed between two ops that assign the same divisions in
+        opposite orders: a core would read a slice another core's scratchpad
+        holds.  Through HBM the same pair plans: every core addresses the one
+        buffer, and the cross-core order is the scheduler's."""
+        for owned in (True, False):
+            first, second = make_chained_op_specs(
+                owned=owned, divisions={"d0": 2, "d1": 4}
+            )
+            second.core_id_to_work_slice = {
+                sympy.Symbol("d0"): sympy.sympify("Mod(floor(core_id/4), 2)"),
+                sympy.Symbol("d1"): sympy.sympify("Mod(core_id, 4)"),
+                sympy.Symbol("d2"): sympy.Integer(0),
+            }
+            with self.subTest(owned=owned):
+                if owned:
+                    with self.assertRaises(NotImplementedError) as ctx:
+                        ktir.build_kernel_plan([first, second])
+                    self.assertIn("different slices", str(ctx.exception))
+                else:
+                    self.assertEqual(
+                        len(ktir.build_kernel_plan([first, second]).steps), 2
+                    )
 
     def test_the_tile_shrinks_and_the_view_does_not(self):
         """One core's tile is its share; every core addresses the whole buffer."""
@@ -3415,11 +3441,6 @@ class TestMatmulPlan(unittest.TestCase):
         a = dict(plan.steps[0].composed)["arg0"]
         self.assertEqual(a.offsets, (0, 65536, 131072, 196608))
 
-    def test_a_k_split_operand_in_lx_is_refused(self):
-        spec = make_matmul_spec(cores=1, k_split=4, allocations=[{"lx": 0}, None, None])
-        with self.assertRaisesRegex(NotImplementedError, "not in HBM"):
-            ktir.build_kernel_plan([spec])
-
     def test_reading_a_k_split_result_kept_in_lx_is_refused(self):
         """Only the last core of each K group holds the sum, in its own LX."""
         matmul = make_matmul_spec(
@@ -3562,6 +3583,77 @@ class TestMatmulPlan(unittest.TestCase):
             ktir.PlanOptions(frontend_pool_allocation=True),
         )
         self.assertEqual([step.op for step in plan.steps], ["batchmatmul", "sum"])
+
+    def test_a_sum_over_divided_rows_composes_an_lx_input_from_every_core(self):
+        """sum_sub_sum's last two ops: ``sub`` writes ``d[128, 256]`` into LX by
+        rows over 32 cores, and ``sum`` reduces those rows, divided the same
+        way.  The sum's input is composed from the 32 cores' LX shares."""
+        rows, cols = sympy.symbols("c0 c1")
+        stick, lane = sympy.floor(cols / 64), sympy.Mod(cols, 64)
+        coords = [stick, rows, lane]
+        sub = make_op_spec(
+            "sub",
+            names=["b", "s", "d"],
+            sizes=[[4, 128, 64], [4, 128, 64], [4, 128, 64]],
+            coords_per_arg=[coords, coords, coords],
+            allocations=[None, None, {"lx": 0}],
+            space={rows: (128, 32), cols: (256, 1)},
+        )
+        n, m = sympy.symbols("e0 e1")
+        total = make_op_spec(
+            "sum",
+            is_reduction=True,
+            inputs=1,
+            names=["d", "out"],
+            sizes=[[4, 128, 64], [1, 4, 64]],
+            coords_per_arg=[
+                [sympy.floor(n / 64), m, sympy.Mod(n, 64)],
+                [sympy.Integer(0), sympy.floor(n / 64), sympy.Mod(n, 64)],
+            ],
+            allocations=[{"lx": 0}, None],
+            space={n: (256, 1), m: (128, 32)},
+            first_arg_index=2,
+        )
+        plan = ktir.build_kernel_plan([sub, total])
+        step = plan.steps[1]
+        self.assertEqual(step.holder, ((), 31))
+        [(name, shares)] = step.composed
+        self.assertEqual(name, "d")
+        self.assertEqual(shares.buffer.space, "LX")
+        self.assertEqual(shares.buffer.layout.extent, (4, 4, 64))  # 4 rows each
+        self.assertEqual(shares.origins[5], (5, (0, 20, 0)))  # core 5: rows 20-23
+        self.assertEqual(step.ins[0][1].extent, (4, 128, 64))
+
+    def test_an_lx_input_divided_unlike_its_writer_is_refused(self):
+        rows, cols = sympy.symbols("c0 c1")
+        stick, lane = sympy.floor(cols / 64), sympy.Mod(cols, 64)
+        coords = [stick, rows, lane]
+        sub = make_op_spec(
+            "sub",
+            names=["b", "s", "d"],
+            sizes=[[4, 128, 64]] * 3,
+            coords_per_arg=[coords] * 3,
+            allocations=[None, None, {"lx": 0}],
+            # Rows by 16 and column sticks by 2: the sum divides only the rows.
+            space={rows: (128, 16), cols: (256, 2)},
+        )
+        n, m = sympy.symbols("e0 e1")
+        total = make_op_spec(
+            "sum",
+            is_reduction=True,
+            inputs=1,
+            names=["d", "out"],
+            sizes=[[4, 128, 64], [1, 4, 64]],
+            coords_per_arg=[
+                [sympy.floor(n / 64), m, sympy.Mod(n, 64)],
+                [sympy.Integer(0), sympy.floor(n / 64), sympy.Mod(n, 64)],
+            ],
+            allocations=[{"lx": 0}, None],
+            space={n: (256, 1), m: (128, 32)},
+            first_arg_index=2,
+        )
+        with self.assertRaisesRegex(NotImplementedError, "different slices"):
+            ktir.build_kernel_plan([sub, total])
 
     def test_the_recipe_contracts_and_reduces(self):
         recipe = ktir.KtirBuilder.RECIPES["batchmatmul"]

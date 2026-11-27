@@ -1857,24 +1857,29 @@ def _same_slices(
 
 
 def _check_handoffs(specs: Sequence[Any], grid: tuple[int, ...]) -> None:
-    """Every buffer one op leaves for a later op of the kernel is read by the
-    cores that wrote it.
+    """Every buffer one op leaves in LX for a later op of the kernel is read by
+    the cores that hold it.
 
-    A core runs every stage, so the slice of a buffer one stage wrote on a core
-    is the slice the next stage finds there -- in the core's own scratchpad for an
-    LX buffer, and with no order between the cores' stages for an HBM one.  The
+    LX is each core's own scratchpad, so the slice of an LX buffer one stage
+    wrote on a core is the slice the next stage finds there, and nowhere else: a
     reader has to take the same slice, so the two ops have to give every core the
-    same slice of their work.  Two ops with no buffer between them may divide
-    their work differently.
+    same slice of the buffer.  Reading across the cores' LX takes a view composed
+    of their shares -- an LX relayout's source, a cross-core reduction's input.
+
+    An HBM buffer needs none of this.  Every core addresses the same global
+    memory, so a reader reads whatever slice it reads, as it reads any input;
+    that one core wrote it and another reads it is a data dependence, and the
+    cross-core order of a write and a read is the scheduler's (by address
+    overlap), as it is for every composed read.  Two ops with no LX buffer
+    between them may divide their work differently.
     """
     total = grid[0]
     writers: dict[str, OpSpec] = {}
     # The arg each writer wrote, which describes the buffer in its symbols.
     written: dict[str, TensorArg] = {}
-    # The results of cross-core reductions, which one core of each group writes:
-    # kept in LX, only that core holds them; in HBM, every core can read them.
+    # The results of cross-core reductions kept in LX: only the last core of
+    # each group holds them.
     lx_cross_core_results: set[str] = set()
-    hbm_cross_core_results: set[str] = set()
     for spec in _op_specs(specs):
         # The arg roles read directly (``_roles``), since only which buffer an
         # op writes matters here, not its arity.
@@ -1884,14 +1889,11 @@ def _check_handoffs(specs: Sequence[Any], grid: tuple[int, ...]) -> None:
         out, inputs = roles
         # An LX relayout reads its source through a view composed of every
         # owner's share, so it is the one reader that may take other slices than
-        # the cores wrote: reading across the cores is what it is for.
+        # the cores wrote: reading across the cores is what it is for.  (A
+        # cross-core reduction's LX input is composed from every core's share as
+        # the op's own division places it, so that division must be the
+        # writer's, which the ordinary comparison below checks.)
         relayout = is_lx_relayout_identity(spec.op, spec.args, spec.op_info)
-        # A cross-core reduction reads its inputs through views composed of every
-        # slice (``_cross_core_operands``), so it too may read slices other cores
-        # wrote.  Its inputs are in HBM, where the cross-core order of a write
-        # and a read is the scheduler's (by address overlap), as it is for an LX
-        # relayout's.
-        cross_core = _split_reduced(spec) is not None
         for arg in inputs:
             if buf_id(arg) in lx_cross_core_results:
                 # Only the last core of each group holds the finished value
@@ -1906,18 +1908,8 @@ def _check_handoffs(specs: Sequence[Any], grid: tuple[int, ...]) -> None:
                     "holds; reading it in the same kernel is not supported yet"
                 )
             writer = writers.get(buf_id(arg))
-            if (
-                writer is None
-                or relayout
-                or cross_core
-                or buf_id(arg) in hbm_cross_core_results
-            ):
-                # The last case: a cross-core reduction's result in HBM.  The last
-                # core of every group writes its group's slice, so together they
-                # write all of it, and a reader on any core finds its slice there
-                # -- the cross-core order being the scheduler's, as above.  This
-                # is the decode shape the frontend produces: a K-split ``x @ W``
-                # into the HBM pool, read by an elementwise op on fewer cores.
+            in_hbm = lx_address_of(arg) is None and not is_threaded(arg)
+            if writer is None or relayout or in_hbm:
                 continue
             if is_lx_relayout_identity(writer.op, writer.args, writer.op_info):
                 # A relayout's destination is held as its ownership says, so the
@@ -1936,18 +1928,17 @@ def _check_handoffs(specs: Sequence[Any], grid: tuple[int, ...]) -> None:
             ):
                 raise NotImplementedError(
                     f"OpSpec->KTIR: {spec.op!r} reads {arg.name!r}, which "
-                    f"{writer.op!r} writes, but gives the cores different slices "
-                    "of its work, so a core would read a slice another core wrote; "
-                    "a kernel that hands a buffer between ops that assign cores "
-                    "differently is not supported"
+                    f"{writer.op!r} writes into LX, but gives the cores different "
+                    "slices of it, so a core would read a slice another core's "
+                    "scratchpad holds; an LX buffer handed between ops that assign "
+                    "cores differently needs a relayout"
                 )
         writers[buf_id(out)] = spec
         written[buf_id(out)] = out
-        if cross_core:
-            if lx_address_of(out) is not None or is_threaded(out):
-                lx_cross_core_results.add(buf_id(out))
-            else:
-                hbm_cross_core_results.add(buf_id(out))
+        if _split_reduced(spec) is not None and (
+            lx_address_of(out) is not None or is_threaded(out)
+        ):
+            lx_cross_core_results.add(buf_id(out))
 
 
 _CORE_ID = "core_id"
@@ -2531,7 +2522,9 @@ class KernelPlan:
                     "across cores and is coarse-tiled; a cross-core reduction "
                     "inside a loop is not supported yet"
                 )
-            composed = self._cross_core_operands(inputs, reduced, k_split)
+            composed = self._cross_core_operands(
+                inputs, reduced, k_split, symbols, divisors, divisions
+            )
             # Every operand is read whole along the reduced dim, from the view
             # composed of its slices, so its tile is the core's share of the
             # other dims only.
@@ -2633,6 +2626,21 @@ class KernelPlan:
                     "in one stage are not supported"
                 )
             accesses[buf_id(arg)] = access
+        for arg in inputs:
+            view = dict(composed).get(buf_id(arg))
+            if view is not None and view.buffer.space == "LX":
+                # Read through the view composed of every core's share, so the
+                # tile is placed in the WHOLE tensor's coordinates, where an
+                # ordinary LX access sits at its own share's origin.
+                extent, rows = _divide(arg, symbols, input_divisors)
+                accesses[buf_id(arg)] = _access(
+                    arg,
+                    extent,
+                    rows,
+                    Layout(extent=view.extent, strides=()),
+                    view.buffer.elems,
+                    buffer=view.buffer,
+                )
         if not spec.is_reduction:
             # The two shapes a pointwise op can take, on the same bit that chose
             # the arm: the arm says what can be spelled, ``broadcast`` says what
@@ -2865,7 +2873,13 @@ class KernelPlan:
         )
 
     def _cross_core_operands(
-        self, inputs: Sequence[TensorArg], reduced: Any, k_split: int
+        self,
+        inputs: Sequence[TensorArg],
+        reduced: Any,
+        k_split: int,
+        symbols: Sequence[Any],
+        divisors: dict,
+        divisions: Sequence[Division],
     ) -> tuple[tuple[str, DistributedView], ...]:
         """Each operand of a cross-core reduction, composed from its slices.
 
@@ -2880,18 +2894,31 @@ class KernelPlan:
 
         The memory space does not change the form, which is the point of
         composing: an operand in HBM is composed from slices of its one buffer in
-        global memory.  An operand in LX is not supported yet, since each core
-        holds only its own share and the parts would have to name the cores of
-        every K group.
+        global memory, and an operand in LX from every core's share of it
+        (``_lx_shares_view``).
         """
         composed = []
         for arg in inputs:
-            if lx_address_of(arg) is not None or is_threaded(arg):
+            if is_threaded(arg):
                 raise NotImplementedError(
-                    f"OpSpec->KTIR: operand {arg.name!r} of a cross-core reduction is "
-                    "not in HBM; composing its K slices from the cores' LX is not "
-                    "supported yet"
+                    f"OpSpec->KTIR: operand {arg.name!r} of a cross-core reduction "
+                    "is carried as a value, so it has no slices to compose"
                 )
+            if lx_address_of(arg) is not None:
+                if any(
+                    part is not None and part[1] == reduced
+                    for part in (
+                        _coordinate_part(arg, axis)
+                        for axis in range(len(arg.device_size))
+                    )
+                ):
+                    composed.append(
+                        (
+                            buf_id(arg),
+                            self._lx_shares_view(arg, symbols, divisors, divisions),
+                        )
+                    )
+                continue
             sizes = [int(size) for size in arg.device_size]
             slice_sizes = list(sizes)
             k_axes = []
@@ -2955,6 +2982,63 @@ class KernelPlan:
                 )
             )
         return tuple(composed)
+
+    def _lx_shares_view(
+        self,
+        arg: TensorArg,
+        symbols: Sequence[Any],
+        divisors: dict,
+        divisions: Sequence[Division],
+    ) -> DistributedView:
+        """An LX operand of a cross-core reduction, composed from every core's
+        share of it.
+
+        Each core holds the share the op's own division gives it -- the same
+        share the op that wrote the buffer gave it, which ``_check_handoffs``
+        requires -- at the buffer's LX address in its own scratchpad.  So part
+        ``c`` is core ``c``'s share, placed at its slices of ``divisions`` times
+        the per-core step along each axis, as a relayout's source is
+        (``_owned_view``).  Two cores holding the same share would compose
+        overlapping parts, which is refused: that is a replicated operand.
+        """
+        extent, rows = _divide(arg, symbols, divisors)
+        cores = functools.reduce(lambda a, d: a * d.div, divisions, 1)
+        ops = {"div": lambda x, by: x // by, "rem": lambda x, by: x % by}
+        origins = []
+        seen: set[tuple[int, ...]] = set()
+        for core in range(cores):
+            slots = []
+            for division in divisions:
+                index = core
+                for kind, by in division.steps:
+                    index = ops[kind](index, by)
+                slots.append(index)
+            origin = tuple(
+                sum(row[axis] * slot for row, slot in zip(rows, slots))
+                for axis in range(len(extent))
+            )
+            if origin in seen:
+                raise NotImplementedError(
+                    f"OpSpec->KTIR: {arg.name!r}, an LX operand of a cross-core "
+                    "reduction, is held whole by more than one core; a replicated "
+                    "LX operand is not supported"
+                )
+            seen.add(origin)
+            origins.append((core, origin))
+        share = dataclasses.replace(arg, device_size=list(extent))
+        layout, _ = _solve_layout(share, ())
+        buffer = _buffer(
+            share,
+            layout,
+            ElemTypes.of(arg.device_dtype, _arrangement(arg)),
+            bake_addresses=self.options.bake_addresses,
+            frontend_pool_allocation=self.options.frontend_pool_allocation,
+        )
+        return DistributedView(
+            buffer=buffer,
+            extent=tuple(int(size) for size in arg.device_size),
+            origins=tuple(origins),
+        )
 
     def _access_of(
         self,
