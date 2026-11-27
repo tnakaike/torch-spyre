@@ -3773,8 +3773,27 @@ class KtirBuilder:
         """
         key = (stage, buffer.buf_id)
         if key not in self.views:
-            self.views[key] = self.memory_view(self.bases[buffer.buf_id], buffer)
+            self.views[key] = self.memory_view(self.base_of(buffer), buffer)
         return self.views[key]
+
+    def base_of(self, buffer: Buffer):
+        """The base address ``buffer`` is viewed at.
+
+        The buffer's own for an LX access that does not view the buffer from
+        its start: a local LX read, which the frontend rebases onto a dense
+        subrange of its parent's share (``lx_read_contracts.normalize_local_read``),
+        names the parent's buffer at ``parent address + subrange offset``.  The
+        per-``buf_id`` base bound at the function's entry is the first access's,
+        the parent's, so reading it here would view the share from its start.
+        """
+        if buffer.space == "LX" and buffer.base_elements is not None:
+            registered = self.plan.buffers.get(buffer.buf_id)
+            if (
+                registered is not None
+                and registered.base_elements != buffer.base_elements
+            ):
+                return self.icst_index(buffer.base_elements)
+        return self.bases[buffer.buf_id]
 
     def access_tile(self, access: Access, stage: int):
         """``ktdp.construct_access_tile`` for ``access``, into ``stage``'s view.
@@ -3862,7 +3881,7 @@ class KtirBuilder:
         sizes = [int(e) for e in layout.extent]
         strides = [int(st) for st in layout.strides]
         elem_t = self.named_type(view.buffer.elems.storage)
-        base = self.bases[view.buffer.buf_id]
+        base = self.base_of(view.buffer)
         parts = []
         for core, origin in view.origins:
             space = ktdp.MemorySpaceAttr.get(ktdp.MemorySpaceKind.ct_local, core)

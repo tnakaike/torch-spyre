@@ -266,6 +266,38 @@ module {
         )
         self.assertEqual(emitted, self.EXPECTED_LX_CHAIN_KTIR)
 
+    def test_a_local_lx_read_views_its_subrange(self):
+        """A consumer reading the second half of an LX intermediate's rows.
+
+        The frontend rebases such a read onto the subrange (``normalize_local_read``):
+        the same buffer, its own extent, at the parent's address plus the
+        subrange's offset.  The consumer's view sits at that offset, not at the
+        parent's start where the producer stores.
+        """
+        from torch_spyre._inductor.codegen.ktir import generate_ktir
+
+        half = [8, 512, 64]
+        offset_bytes = 8 * 512 * 64 * 2  # rows 8..15, fp16
+        specs = [
+            make_op_spec(names=["a", "b", "t"], allocations=[None, None, {"lx": 0}]),
+            make_op_spec(
+                names=["t", "c", "out"],
+                sizes=[half, half, half],
+                allocations=[{"lx": offset_bytes}, None, None],
+                first_arg_index=2,
+            ),
+        ]
+        emitted = generate_ktir("ktir_local_read", specs)
+        lx_views = [ln for ln in emitted.splitlines() if "ct_local" in ln]
+        self.assertEqual(len(lx_views), 2)
+        store_view, read_view = lx_views
+        self.assertIn("sizes: [16, 512, 64]", store_view)
+        self.assertIn("sizes: [8, 512, 64]", read_view)
+        base = read_view.split("construct_memory_view ")[1].split(",")[0]
+        self.assertRegex(
+            emitted, rf"{base} = arith\.constant {offset_bytes // 2} : index"
+        )
+
     def test_two_lx_intermediates_feed_one_op(self):
         """``(a + b) * (c + d)``: both sums in LX at their own addresses."""
         from torch_spyre._inductor.codegen.ktir import generate_ktir
