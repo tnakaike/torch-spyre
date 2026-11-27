@@ -1043,7 +1043,6 @@ class SpyreKernel(Kernel[CSEVariable]):
         )
         if (
             _spyre_config.lx_planner_relayout
-            and not _spyre_config.ktir_emitter
             and tensor_arg.is_input
             and "lx" in tensor_arg.allocation
             and isinstance(operation, ComputedBuffer)

@@ -901,14 +901,15 @@ def test_plan_reuse_keeps_materialization_guard_and_retry_recollects():
 
 @pytest.mark.parametrize("plans", [[], [_relayout_plan()]])
 @pytest.mark.parametrize(
-    "disabled",
-    [None, "lx_planner_relayout", "co_optimizing_lx_planning", "ktir_emitter"],
+    "disabled", [None, "lx_planner_relayout", "co_optimizing_lx_planning"]
 )
-def test_anchor_returns_unchanged_plans(plans, disabled):
+@pytest.mark.parametrize("ktir_emitter", [False, True])
+def test_anchor_returns_unchanged_plans(plans, disabled, ktir_emitter):
+    # The KTIR emitter lowers LX relayouts too, so it does not disable them.
     flags = {
         "lx_planner_relayout": True,
         "co_optimizing_lx_planning": False,
-        "ktir_emitter": False,
+        "ktir_emitter": ktir_emitter,
     }
     if disabled:
         flags[disabled] = not flags[disabled]
@@ -923,7 +924,7 @@ def test_anchor_returns_unchanged_plans(plans, disabled):
     assert collect.call_count == int(disabled is None)
 
 
-@pytest.mark.parametrize("mode", ["unsupported_solver", "off", "ktir"])
+@pytest.mark.parametrize("mode", ["unsupported_solver", "off"])
 def test_fixed_plan_handoff_keeps_feature_gates(mode):
     solver = (
         FirstFitLayoutSolver if mode == "unsupported_solver" else GreedyLayoutSolver
@@ -931,9 +932,7 @@ def test_fixed_plan_handoff_keeps_feature_gates(mode):
     allocator = ScratchpadAllocator(solver, 256)
     graph = _allocation_graph()
     with (
-        config.patch(
-            {"lx_planner_relayout": mode != "off", "ktir_emitter": mode == "ktir"}
-        ),
+        config.patch({"lx_planner_relayout": mode != "off"}),
         mock_patch.object(allocator_module, "collect_lx_relayout_plans") as collect,
         mock_patch.object(allocator, "_generate_buffers", return_value=[]) as generate,
         mock_patch.object(allocator, "_append_lx_relayout_destinations"),

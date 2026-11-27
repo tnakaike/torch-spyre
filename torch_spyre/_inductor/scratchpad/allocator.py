@@ -1008,7 +1008,6 @@ class _BufferResidencyChecks:
     def _prefix_gather(self) -> bool:
         return (
             config.lx_planner_relayout
-            and not config.ktir_emitter
             and prefix_lx_gather_source(self.graph, self.name, self.uses)
             and (
                 (
@@ -1247,7 +1246,7 @@ class ScratchpadAllocator:
             return self._generate_buffers(graph)
         if lx_relayout_plans is None:
             plans = collect_lx_relayout_plans(graph)
-        elif not config.lx_planner_relayout or config.ktir_emitter:
+        elif not config.lx_planner_relayout:
             plans = []
         else:
             if materialized_lx_relayouts(graph):
@@ -5418,11 +5417,7 @@ class CoOptimizingAllocator(ScratchpadAllocator):
         already-free divisions, so it won't drop the one group that would let
         this parent join them.
         """
-        if (
-            not self._decides_lx_relayouts
-            or not config.lx_solver_relayout
-            or config.ktir_emitter
-        ):
+        if not self._decides_lx_relayouts or not config.lx_solver_relayout:
             return {}
         if consumer_op is None:
             return {}

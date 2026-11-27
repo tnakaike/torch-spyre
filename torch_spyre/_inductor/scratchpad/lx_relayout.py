@@ -1331,7 +1331,7 @@ def local_lx_subrange_geometry(graph, producer, consumer):
     candidate matching and committed emission must still prove same-core
     addressing. Existing outputs, allocation costs and dependencies are kept.
     """
-    if not config.lx_planner_relayout or config.ktir_emitter:
+    if not config.lx_planner_relayout:
         return None
     if isinstance(consumer, ComputedBuffer) and isinstance(consumer.data, Scatter):
         return _local_lx_scatter_geometry(graph, producer, consumer)
@@ -1482,7 +1482,7 @@ def _local_lx_emission_view(op, dep, name):
 
 def local_lx_emission_contract(graph, name, consumer) -> LocalReadEmission | None:
     """Recheck the live graph at the actual read, then export immutable facts."""
-    if not config.lx_planner_relayout or config.ktir_emitter:
+    if not config.lx_planner_relayout:
         return None
     producer = graph.get_buffer(name)
     reads = [dep for dep in op_read_writes(consumer).reads if dep.name == name]
@@ -1590,7 +1590,7 @@ def collect_lx_relayout_plans(
     ownership_overrides: Mapping[str, TensorWorkDivision] | None = None,
     unprojectable_sources: list[str] | None = None,
 ) -> list[LXRelayoutPlan]:
-    if not config.lx_planner_relayout or config.ktir_emitter:
+    if not config.lx_planner_relayout:
         return []
     if materialized_lx_relayouts(graph):
         raise RuntimeError("LX relayout planning requires an unmaterialized graph")
@@ -1952,11 +1952,7 @@ def anchor_lx_relayout_ownership(graph: GraphLowering) -> list[LXRelayoutPlan] |
     immediate allocation only if no ownership changed; otherwise recollect.
     """
 
-    if (
-        not config.lx_planner_relayout
-        or config.co_optimizing_lx_planning
-        or config.ktir_emitter
-    ):
+    if not config.lx_planner_relayout or config.co_optimizing_lx_planning:
         return None
 
     unprojectable_sources: list[str] = []
