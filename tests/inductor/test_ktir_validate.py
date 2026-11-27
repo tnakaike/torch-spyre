@@ -3420,8 +3420,8 @@ class TestMatmulPlan(unittest.TestCase):
         with self.assertRaisesRegex(NotImplementedError, "not in HBM"):
             ktir.build_kernel_plan([spec])
 
-    def test_reading_a_k_split_result_in_the_kernel_is_refused(self):
-        """Only the last core of each K group holds the sum."""
+    def test_reading_a_k_split_result_kept_in_lx_is_refused(self):
+        """Only the last core of each K group holds the sum, in its own LX."""
         matmul = make_matmul_spec(
             cores=1, k_split=4, allocations=[None, None, {"lx": 0}]
         )
@@ -3486,6 +3486,40 @@ class TestMatmulPlan(unittest.TestCase):
         )
         with self.assertRaisesRegex(NotImplementedError, "different slices"):
             ktir.build_kernel_plan([matmul, silu])
+
+    def test_a_k_split_result_in_hbm_is_read_by_an_op_on_fewer_cores(self):
+        """The decode shape: ``exp(x[1, 4096] @ w[4096, 64])``.  The K-split
+        matmul writes the HBM pool from the last core, and ``exp`` reads it on
+        one core -- core 0 -- which is not the core that wrote it."""
+        n, k = sympy.symbols("c0 c1")
+        matmul = make_op_spec(
+            "batchmatmul",
+            is_reduction=True,
+            sizes=[[1, 64, 64], [1, 4096, 64], [1, 1, 64]],
+            coords_per_arg=[
+                [sympy.Integer(0), sympy.floor(k / 64), sympy.Mod(k, 64)],
+                [sympy.floor(n / 64), k, sympy.Mod(n, 64)],
+                [sympy.floor(n / 64), sympy.Integer(0), sympy.Mod(n, 64)],
+            ],
+            allocations=[None, None, {"hbm_pool": 0}],
+            space={n: (64, 1), k: (4096, 32)},
+        )
+        exp = make_op_spec(
+            "exp",
+            inputs=1,
+            names=["buf0", "buf1"],
+            size=[1, 64],
+            coords_per_arg=[[sympy.floor(n / 64), sympy.Mod(n, 64)]] * 2,
+            allocations=[{"hbm_pool": 0}, None],
+            space={n: (64, 1)},
+            first_arg_index=2,
+        )
+        plan = ktir.build_kernel_plan(
+            [matmul, exp], ktir.PlanOptions(frontend_pool_allocation=True)
+        )
+        mm_step, exp_step = plan.steps
+        self.assertEqual(mm_step.holder, ((), 31))
+        self.assertEqual(exp_step.cores, 1)
 
     @staticmethod
     def _sum_over_divided_rows(name="buf0", first_arg_index=2, pooled=True):

@@ -1871,8 +1871,10 @@ def _check_handoffs(specs: Sequence[Any], grid: tuple[int, ...]) -> None:
     writers: dict[str, OpSpec] = {}
     # The arg each writer wrote, which describes the buffer in its symbols.
     written: dict[str, TensorArg] = {}
-    # The results of cross-core reductions, which one core of each group holds.
-    k_split_results: set[str] = set()
+    # The results of cross-core reductions, which one core of each group writes:
+    # kept in LX, only that core holds them; in HBM, every core can read them.
+    lx_cross_core_results: set[str] = set()
+    hbm_cross_core_results: set[str] = set()
     for spec in _op_specs(specs):
         # The arg roles read directly (``_roles``), since only which buffer an
         # op writes matters here, not its arity.
@@ -1891,19 +1893,31 @@ def _check_handoffs(specs: Sequence[Any], grid: tuple[int, ...]) -> None:
         # relayout's.
         cross_core = _split_reduced(spec) is not None
         for arg in inputs:
-            if buf_id(arg) in k_split_results:
-                # Only the last core of each K group holds the finished sum
-                # (``_cross_core_holder``), so a reader on any other core reads
-                # nothing.  The frontend hands it on through a relayout from
-                # those cores (``completed_producer_cores``), not yet supported.
+            if buf_id(arg) in lx_cross_core_results:
+                # Only the last core of each group holds the finished value
+                # (``_cross_core_holder``), in its own LX, so a reader on any
+                # other core reads nothing.  The frontend hands it on through a
+                # relayout from those cores (``completed_producer_cores``), which
+                # is not supported yet.
                 raise NotImplementedError(
                     f"OpSpec->KTIR: {spec.op!r} reads {arg.name!r}, the result of "
                     "a cross-core reduction (a K-split matmul or a sum over divided "
-                    "rows), which only the last core of each group holds; reading "
-                    "it in the same kernel is not supported yet"
+                    "rows) kept in LX, which only the last core of each group "
+                    "holds; reading it in the same kernel is not supported yet"
                 )
             writer = writers.get(buf_id(arg))
-            if writer is None or relayout or cross_core:
+            if (
+                writer is None
+                or relayout
+                or cross_core
+                or buf_id(arg) in hbm_cross_core_results
+            ):
+                # The last case: a cross-core reduction's result in HBM.  The last
+                # core of every group writes its group's slice, so together they
+                # write all of it, and a reader on any core finds its slice there
+                # -- the cross-core order being the scheduler's, as above.  This
+                # is the decode shape the frontend produces: a K-split ``x @ W``
+                # into the HBM pool, read by an elementwise op on fewer cores.
                 continue
             if is_lx_relayout_identity(writer.op, writer.args, writer.op_info):
                 # A relayout's destination is held as its ownership says, so the
@@ -1930,7 +1944,10 @@ def _check_handoffs(specs: Sequence[Any], grid: tuple[int, ...]) -> None:
         writers[buf_id(out)] = spec
         written[buf_id(out)] = out
         if cross_core:
-            k_split_results.add(buf_id(out))
+            if lx_address_of(out) is not None or is_threaded(out):
+                lx_cross_core_results.add(buf_id(out))
+            else:
+                hbm_cross_core_results.add(buf_id(out))
 
 
 _CORE_ID = "core_id"
