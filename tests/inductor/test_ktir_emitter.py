@@ -805,6 +805,18 @@ module {
         emitted = generate_ktir("ktir_fused_mm_0", [make_matmul_spec()])
         self.assertEqual(emitted, self.EXPECTED_MM_KTIR)
 
+    def test_a_k_split_runs_on_the_last_k_slice_over_composed_operands(self):
+        from torch_spyre._inductor.codegen.ktir import generate_ktir
+
+        emitted = generate_ktir("k", [make_matmul_spec(cores=1, k_split=4)])
+        self.assertIn("arith.cmpi eq", emitted)
+        self.assertIn("scf.if", emitted)
+        self.assertEqual(emitted.count("construct_distributed_memory_view"), 2)
+        self.assertNotIn("ct_local", emitted)
+        # Slice 1 of ``a`` starts 131072 bytes past its symbolic base.
+        self.assertIn("arith.constant 131072 : index", emitted)
+        self.assertEqual(emitted.count("linalg.generic"), 1)
+
     def test_bmm_emits_one_contraction(self):
         from torch_spyre._inductor.codegen.ktir import generate_ktir
 

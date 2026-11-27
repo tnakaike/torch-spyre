@@ -527,6 +527,13 @@ class ComputeStep:
     # step.  It is not derivable from ``surface`` alone: a GENERIC step is what a
     # broadcast operand forces, but also what any scalar PAYLOAD needs.
     broadcast: bool = False
+    # The operands read through a composed view, by buf_id: a K-split matmul's,
+    # each composed from every K slice so one contraction reads all of K.
+    composed: tuple[tuple[str, DistributedView], ...] = ()
+    # Which cores run the stage when it is not every core: ``(steps, slice)``,
+    # the stage runs where the tile id taken through ``steps`` is ``slice``.  A
+    # K-split matmul's holders of the finished sum (``_k_split_operands``).
+    holder: tuple[tuple[tuple[str, int], ...], int] | None = None
 
 
 def dtype_of(spec: OpSpec) -> DataFormats:
@@ -569,11 +576,20 @@ class DistributedView:
     layout, its element type), the same record an ordinary stage's LX access
     views; ``extent`` is the whole tensor's ``device_size``, which the parts cover
     exactly.
+
+    The memory space is the buffer's, and composing does not depend on it: an
+    HBM tensor is composed the same way, from slices of the one buffer in global
+    memory.  Those parts all live at the buffer's base, so each starts
+    ``offsets`` past it, in the base's own unit (bytes for a symbolic base, as
+    the HBM pool's offsets are, and elements for a baked one); an LX part starts
+    at its share's address in its own scratchpad, so its offset is zero, and the
+    first number of each ``origins`` entry names the core that holds it.
     """
 
     buffer: Buffer
     extent: tuple[int, ...]
     origins: tuple[tuple[int, tuple[int, ...]], ...]  # (core, origin) per part
+    offsets: tuple[int, ...] = ()  # per part, HBM only
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1853,6 +1869,8 @@ def _check_handoffs(specs: Sequence[Any], grid: tuple[int, ...]) -> None:
     writers: dict[str, OpSpec] = {}
     # The arg each writer wrote, which describes the buffer in its symbols.
     written: dict[str, TensorArg] = {}
+    # The results of K-split matmuls, which one core of each K group holds.
+    k_split_results: set[str] = set()
     for spec in _op_specs(specs):
         # The arg roles read directly (``_roles``), since only which buffer an
         # op writes matters here, not its arity.
@@ -1865,6 +1883,16 @@ def _check_handoffs(specs: Sequence[Any], grid: tuple[int, ...]) -> None:
         # the cores wrote: reading across the cores is what it is for.
         relayout = is_lx_relayout_identity(spec.op, spec.args, spec.op_info)
         for arg in inputs:
+            if buf_id(arg) in k_split_results:
+                # Only the last core of each K group holds the finished sum
+                # (``_k_split_holder``), so a reader on any other core reads
+                # nothing.  The frontend hands it on through a relayout from
+                # those cores (``completed_producer_cores``), not yet supported.
+                raise NotImplementedError(
+                    f"OpSpec->KTIR: {spec.op!r} reads {arg.name!r}, the result of "
+                    "a K-split matmul, which only the last core of each K group "
+                    "holds; reading it in the same kernel is not supported yet"
+                )
             writer = writers.get(buf_id(arg))
             if writer is None or relayout:
                 continue
@@ -1892,6 +1920,11 @@ def _check_handoffs(specs: Sequence[Any], grid: tuple[int, ...]) -> None:
                 )
         writers[buf_id(out)] = spec
         written[buf_id(out)] = out
+        recipe = KtirBuilder.RECIPES.get(spec.op)
+        if recipe is not None and recipe.contracts:
+            k = matmul_reduction_dim(spec.iteration_space, spec.args)
+            if k is not None and int(spec.iteration_space[k][1]) > 1:
+                k_split_results.add(buf_id(out))
 
 
 _CORE_ID = "core_id"
@@ -2039,6 +2072,32 @@ def _copy_index_steps(
         "as (core // q) % copies for any q; that arrangement of copies is not "
         "supported"
     )
+
+
+def _k_split_holder(
+    divisions: Sequence[Division], contracted: Any, k_split: int
+) -> tuple[tuple[tuple[str, int], ...], int]:
+    """Which core of each K group holds a K-split matmul's finished sum.
+
+    The core whose K slice is the LAST one, ``k_split - 1``, which is where the
+    SDSC path's finished sum lands, and nothing names it there either: the
+    frontend emits one K-split ``batchmatmul`` with K as the fastest-varying
+    core index (``config.core_id_k_fast_emission``), so the cores sharing an
+    output slice sit next to each other on the ring, and the backend chains the
+    partial sums along them, leaving the finished sum on the last.  The frontend
+    states that as a rule rather than reading it anywhere --
+    ``pass_utils.completed_reduction_split_on_buf`` ("the completed value is on
+    the last reduction slice"), from which
+    ``lx_relayout.derive_completed_reduction_routes`` builds a following
+    relayout's ``completed_producer_cores`` and ``op_spec_validation`` checks them
+    ("only their last core writes").  So this uses the same rule, read off the
+    same ``core_id_to_work_slice``, to keep a later relayout's
+    ``completed_producer_cores`` right.  On the KTIR path the guard states it:
+    the backend still chooses how the sum is formed, but who ends up with it is
+    the kernel's.
+    """
+    [division] = [d for d in divisions if d.symbol == str(contracted)]
+    return division.steps, k_split - 1
 
 
 class KernelPlan:
@@ -2387,14 +2446,22 @@ class KernelPlan:
             symbol: division.div
             for symbol, division in zip(symbols, divisions, strict=True)
         }
-        if contracted is not None and divisors.get(contracted, 1) > 1:
-            # Each core would hold a partial sum over its share of K, and the
-            # cross-core fold that completes them is not emitted yet.
-            raise NotImplementedError(
-                f"OpSpec->KTIR: matmul {spec.op!r} splits its contracted dim "
-                f"{contracted} across {divisors[contracted]} cores; a K-split "
-                "matmul needs a cross-core fold, which is not supported yet"
-            )
+        k_split = divisors.get(contracted, 1) if contracted is not None else 1
+        composed: tuple[tuple[str, DistributedView], ...] = ()
+        holder = None
+        input_divisors = divisors
+        if k_split > 1:
+            if levels:
+                raise NotImplementedError(
+                    f"OpSpec->KTIR: matmul {spec.op!r} splits its contracted dim "
+                    f"{contracted} and is coarse-tiled; a K-split matmul inside a "
+                    "loop is not supported yet"
+                )
+            composed = self._k_split_operands(inputs, contracted, k_split)
+            # Every operand is read whole along K, from the view composed of its
+            # K slices, so its tile is the core's share of the other dims only.
+            input_divisors = {**divisors, contracted: 1}
+            holder = _k_split_holder(divisions, contracted, k_split)
         broadcast = False
         if not spec.is_reduction:
             # A read of a statistic is squeezed the way its PRODUCER's output was,
@@ -2472,7 +2539,7 @@ class KernelPlan:
                 arg,
                 levels,
                 symbols,
-                divisors,
+                input_divisors if arg.is_input else divisors,
                 head=_reads_stick_head(arg),
                 unfused=position in recipe.unfused,
             )
@@ -2511,6 +2578,11 @@ class KernelPlan:
         # elements.
         _, division_rows = _divide(out, symbols, divisors)
         for level, division in enumerate(divisions):
+            if k_split > 1 and division.symbol == str(contracted):
+                # A K-split matmul's K division moves no output axis by design:
+                # the cores of a K group share one output slice, and only one of
+                # them writes it (``holder``).
+                continue
             if not any(division_rows[level]):
                 raise NotImplementedError(
                     f"OpSpec->KTIR: work division splits {division.symbol} across "
@@ -2539,6 +2611,8 @@ class KernelPlan:
             attrs=attrs,
             dtype=dtype,
             broadcast=broadcast,
+            composed=composed,
+            holder=holder,
             # A threaded buffer never reaches memory: it is carried as a value,
             # so it gets no store, no func parameter, no view and no address.  A
             # pooled or an LX one does reach memory -- at the pool base plus its
@@ -2714,6 +2788,94 @@ class KernelPlan:
             rows=rows,
             slice_rows=slice_rows,
         )
+
+    def _k_split_operands(
+        self, inputs: Sequence[TensorArg], contracted: Any, k_split: int
+    ) -> tuple[tuple[str, DistributedView], ...]:
+        """Each operand of a K-split matmul, composed from its K slices.
+
+        The cross-core reduction of triton#245 section 7: the INPUTS are
+        composed, not the partial sums, and the contraction is written once over
+        the whole of K.  Part ``j`` is the operand's ``j``-th slice of K -- the
+        tile the frontend gives the cores of K slice ``j`` -- so the parts are
+        disjoint and cover the operand; how the sum is formed from them (the ring
+        the SDSC path uses, or anything else) is the backend's.
+
+        The memory space does not change the form, which is the point of
+        composing: an operand in HBM is composed from slices of its one buffer in
+        global memory.  An operand in LX is not supported yet, since each core
+        holds only its own share and the parts would have to name the cores of
+        every K group.
+        """
+        composed = []
+        for arg in inputs:
+            if lx_address_of(arg) is not None or is_threaded(arg):
+                raise NotImplementedError(
+                    f"OpSpec->KTIR: operand {arg.name!r} of a K-split matmul is "
+                    "not in HBM; composing its K slices from the cores' LX is not "
+                    "supported yet"
+                )
+            sizes = [int(size) for size in arg.device_size]
+            slice_sizes = list(sizes)
+            k_axes = []
+            for axis in range(len(sizes)):
+                part = _coordinate_part(arg, axis)
+                if part is not None and part[1] == contracted:
+                    if part[0] == "lane":
+                        continue  # K's sticks are divided, never a stick itself
+                    if sizes[axis] % k_split:
+                        raise NotImplementedError(
+                            f"OpSpec->KTIR: {k_split} K slices do not divide axis "
+                            f"{axis} of {arg.name!r} ({sizes[axis]})"
+                        )
+                    slice_sizes[axis] = sizes[axis] // k_split
+                    k_axes.append(axis)
+            if len(k_axes) != 1:
+                raise NotImplementedError(
+                    f"OpSpec->KTIR: {arg.name!r} spreads K over {len(k_axes)} "
+                    "divided axes; a K-split operand divides one"
+                )
+            [k_axis] = k_axes
+            layout, _ = _solve_layout(arg, ())
+            elems = ElemTypes.of(arg.device_dtype, _arrangement(arg))
+            # A part is the slice at the buffer's address and the WHOLE buffer's
+            # strides: a window into the one buffer, not a buffer of its own.
+            part_layout = Layout(extent=tuple(slice_sizes), strides=layout.strides)
+            buffer = _buffer(
+                dataclasses.replace(arg, device_size=slice_sizes),
+                part_layout,
+                elems,
+                bake_addresses=self.options.bake_addresses,
+                frontend_pool_allocation=self.options.frontend_pool_allocation,
+            )
+            # The base the part starts past: elements for a baked address, bytes
+            # for a symbolic one (the unit the HBM pool's offsets are added in).
+            unit = (
+                1 if buffer.base_elements is not None else num_bytes(arg.device_dtype)
+            )
+            origins = []
+            offsets = []
+            for j in range(k_split):
+                origin = tuple(
+                    j * slice_sizes[axis] if axis == k_axis else 0
+                    for axis in range(len(sizes))
+                )
+                origins.append((j, origin))
+                offsets.append(
+                    unit * sum(o * int(s) for o, s in zip(origin, layout.strides))
+                )
+            composed.append(
+                (
+                    buf_id(arg),
+                    DistributedView(
+                        buffer=buffer,
+                        extent=tuple(sizes),
+                        origins=tuple(origins),
+                        offsets=tuple(offsets),
+                    ),
+                )
+            )
+        return tuple(composed)
 
     def _access_of(
         self,
@@ -3880,10 +4042,11 @@ class KtirBuilder:
                 with self.counted_loop(step.trip) as iv, self.env.scope(iv=iv):
                     self.emit(step.body)
             elif isinstance(step, ComputeStep):
-                if step.cores < self.plan.grid[0]:
-                    with self.on_first_cores(step.cores):
-                        self.compute(step)
-                else:
+                with contextlib.ExitStack() as guards:
+                    if step.cores < self.plan.grid[0]:
+                        guards.enter_context(self.on_first_cores(step.cores))
+                    if step.holder is not None:
+                        guards.enter_context(self.on_slice(*step.holder))
                     self.compute(step)
             elif isinstance(step, RelayoutStep):
                 self.relayout(step)
@@ -3911,6 +4074,29 @@ class KtirBuilder:
             yield
             scf.YieldOp([])
 
+    @contextlib.contextmanager
+    def on_slice(self, steps: Sequence[tuple[str, int]], slice_: int) -> Iterator[None]:
+        """Emit the body under ``scf.if`` on the tile id's slice being ``slice_``.
+
+        The slice is the tile id taken through ``steps``, as ``core_portions``
+        takes it: for a K-split matmul, the core's K slice, so the body runs on
+        the core of each K group that holds the finished sum and nowhere else --
+        the load and the fold included, so the other cores issue no transfer
+        (triton#245 section 7, "the destination set").
+        """
+        tile_id = self.val(ktdp.get_compute_tile_id([self.index_t]))
+        ops = {"div": arith.DivSIOp, "rem": arith.RemSIOp}
+        index = tile_id
+        for kind, by in steps:
+            index = self.val(ops[kind](index, self.icst_index(by)))
+        holds = self.val(
+            arith.CmpIOp(arith.CmpIPredicate.eq, index, self.icst_index(slice_))
+        )
+        if_op = scf.IfOp(holds)
+        with ir.InsertionPoint(if_op.then_block):
+            yield
+            scf.YieldOp([])
+
     def compute(self, step: ComputeStep) -> None:
         """Read the operands, emit the planned surface, dispose of the result.
 
@@ -3928,7 +4114,13 @@ class KtirBuilder:
         arm = self.RECIPES[step.op].arm(step.dtype, broadcast=step.broadcast)
         # This stage's core portions, the outermost levels its accesses index by.
         self.env.set_cores(self.core_portions(step.divisions))
-        ins = [self.operand(buf_id, access, step.stage) for buf_id, access in step.ins]
+        composed = dict(step.composed)
+        ins = [
+            self.composed_operand(composed[buf_id], access)
+            if buf_id in composed
+            else self.operand(buf_id, access, step.stage)
+            for buf_id, access in step.ins
+        ]
         match step.surface:
             case Surface.BARE:
                 value = self._emit_bare(arm.binding(), ins, step)
@@ -4119,13 +4311,27 @@ class KtirBuilder:
         elem_t = self.named_type(view.buffer.elems.storage)
         base = self.base_of(view.buffer)
         parts = []
-        for core, origin in view.origins:
-            space = ktdp.MemorySpaceAttr.get(ktdp.MemorySpaceKind.ct_local, core)
+        for index, (core, origin) in enumerate(view.origins):
+            if view.buffer.space == "HBM":
+                # A slice of the one buffer in global memory, starting its
+                # offset past the buffer's base; no core holds it.
+                space = ktdp.MemorySpaceAttr.get(ktdp.MemorySpaceKind.global_)
+                memref_t = ir.MemRefType.get(sizes, elem_t)
+                offset = view.offsets[index]
+                start = (
+                    self.val(arith.AddIOp(base, self.icst_index(offset)))
+                    if offset
+                    else base
+                )
+            else:
+                space = ktdp.MemorySpaceAttr.get(ktdp.MemorySpaceKind.ct_local, core)
+                memref_t = ir.MemRefType.get(sizes, elem_t, memory_space=space)
+                start = base
             parts.append(
                 self.val(
                     ktdp.construct_memory_view(
-                        result=ir.MemRefType.get(sizes, elem_t, memory_space=space),
-                        offset=base,
+                        result=memref_t,
+                        offset=start,
                         sizes=[],
                         strides=[],
                         static_sizes=sizes,
@@ -4140,6 +4346,16 @@ class KtirBuilder:
                 result=ir.MemRefType.get(list(view.extent), elem_t), memrefs=parts
             )
         )
+
+    def composed_operand(self, view: DistributedView, access: Access):
+        """An input read through a composed view: indices, the view, the tile,
+        the load -- the order ``access_tile`` emits a plain operand in."""
+        indices = self._indices(access)
+        tile = self._tile(self.distributed_view(view), access, indices)
+        tensor_t = ir.RankedTensorType.get(
+            list(access.extent), self.named_type(access.elems.value)
+        )
+        return self.val(ktdp.load(result=tensor_t, access_tile=tile))
 
     def operand(self, buf_id: str, access: Access, stage: int):
         """An input operand's value: a live produced value, or an access + load.

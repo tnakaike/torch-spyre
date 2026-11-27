@@ -3286,6 +3286,7 @@ def make_matmul_spec(
     k_split: int = 1,
     dtype=FP16,
     allocations: list | None = None,
+    baked: bool = False,
 ) -> OpSpec:
     """``a @ b`` as the frontend projects it, divided over ``cores`` cores.
 
@@ -3327,6 +3328,7 @@ def make_matmul_spec(
         space=space,
         dtype=dtype,
         allocations=allocations,
+        baked=baked,
     )
 
 
@@ -3380,9 +3382,63 @@ class TestMatmulPlan(unittest.TestCase):
         )
         self.assertEqual(plan.buffers["arg1"].layout.extent, (4, 64, 8, 4, 64))
 
-    def test_a_k_split_is_refused(self):
-        with self.assertRaisesRegex(NotImplementedError, "K-split matmul"):
-            ktir.build_kernel_plan([make_matmul_spec(cores=1, k_split=4)])
+    def test_a_k_split_reads_each_operand_composed_from_its_k_slices(self):
+        """K in 4 slices (triton#245 section 7): each operand is composed from its
+        4 K slices in global memory, the contraction reads all of K, and only the
+        core holding the LAST K slice runs it -- the SDSC path's rule for where a
+        K-split matmul's finished sum lands."""
+        plan = ktir.build_kernel_plan([make_matmul_spec(cores=1, k_split=4)])
+        [step] = plan.steps
+        self.assertEqual(plan.grid, (4,))
+        self.assertEqual(step.holder, ((), 3))  # tile id == 3
+        composed = dict(step.composed)
+        self.assertEqual(set(composed), {"arg0", "arg1"})
+        a, b = composed["arg0"], composed["arg1"]
+        # a[16, 256, 64]: 4 K sticks per slice, at 4 * 16384 elements apart,
+        # which a symbolic base is offset by in bytes.
+        self.assertEqual(a.buffer.layout.extent, (4, 256, 64))
+        self.assertEqual(a.buffer.layout.strides, (16384, 64, 1))
+        self.assertEqual(a.offsets, (0, 131072, 262144, 393216))
+        self.assertEqual([origin for _, origin in a.origins][1], (4, 0, 0))
+        # b, viewed as [8, 16, 64, 64]: the slices are along its K-stick axis.
+        self.assertEqual(b.buffer.layout.extent, (8, 4, 64, 64))
+        self.assertEqual(b.offsets, (0, 32768, 65536, 98304))
+        # Each operand is read whole along K.
+        self.assertEqual(step.ins[0][1].extent, (16, 256, 64))
+        self.assertEqual(step.ins[1][1].extent, (8, 16, 64, 64))
+
+    def test_a_k_split_offsets_a_baked_base_in_elements(self):
+        plan = ktir.build_kernel_plan(
+            [make_matmul_spec(cores=1, k_split=4, baked=True)],
+            ktir.PlanOptions(bake_addresses=True),
+        )
+        a = dict(plan.steps[0].composed)["arg0"]
+        self.assertEqual(a.offsets, (0, 65536, 131072, 196608))
+
+    def test_a_k_split_operand_in_lx_is_refused(self):
+        spec = make_matmul_spec(cores=1, k_split=4, allocations=[{"lx": 0}, None, None])
+        with self.assertRaisesRegex(NotImplementedError, "not in HBM"):
+            ktir.build_kernel_plan([spec])
+
+    def test_reading_a_k_split_result_in_the_kernel_is_refused(self):
+        """Only the last core of each K group holds the sum."""
+        matmul = make_matmul_spec(
+            cores=1, k_split=4, allocations=[None, None, {"lx": 0}]
+        )
+        m, n = sympy.symbols("c0 c1")
+        out_coords = [sympy.floor(n / 64), m, sympy.Mod(n, 64)]
+        silu = make_op_spec(
+            "silu",
+            inputs=1,
+            names=["buf0", "buf1"],
+            size=[8, 256, 64],
+            coords_per_arg=[out_coords, out_coords],
+            allocations=[{"lx": 0}, None],
+            space={m: (256, 1), n: (512, 1)},
+            first_arg_index=2,
+        )
+        with self.assertRaisesRegex(NotImplementedError, "result of a K-split"):
+            ktir.build_kernel_plan([matmul, silu])
 
     def test_only_16_bit_operands_are_accepted(self):
         with self.assertRaises(NotImplementedError):
