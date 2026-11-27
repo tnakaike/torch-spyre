@@ -81,7 +81,10 @@ from torch_spyre._inductor.constants import (
     MAX_POOL_SIZE_BYTES,
     STAGGERED_EAS,
 )
-from torch_spyre._inductor.core_mapping import core_mappings_equal
+from torch_spyre._inductor.core_mapping import (
+    core_mappings_equal,
+    matmul_reduction_dim,
+)
 from torch_spyre._inductor.logging_utils import get_inductor_logger
 from torch_spyre._inductor.op_spec import (
     LoopSpec,
@@ -1165,6 +1168,146 @@ def _reduction_surface(spec: OpSpec) -> Surface:
     return _reduce_surface(iters, in_map, out_map)
 
 
+def _coordinate_part(arg: TensorArg, axis: int) -> tuple | None:
+    """What one device axis of ``arg`` indexes, as a hashable part, or ``None``.
+
+    ``("whole", c)`` for a bare symbol, ``("outer", c, q)`` for ``c // q`` and
+    ``("lane", c, q)`` for ``c % q``; ``None`` for a unit axis no symbol walks.
+    Two operands index the same iteration dim exactly when they name the same
+    part, which is what makes the contraction's maps projections.
+    """
+    coord = sympy.sympify(arg.device_coordinates[axis])
+    size = int(arg.device_size[axis])
+    if not coord.free_symbols:
+        if size != 1:
+            raise NotImplementedError(
+                f"OpSpec->KTIR: axis {axis} of {arg.name!r} is constant {coord} "
+                f"over {size} elements"
+            )
+        return None
+    if isinstance(coord, sympy.Symbol):
+        return ("whole", coord)
+    if isinstance(coord, sympy.Mod) and isinstance(coord.args[0], sympy.Symbol):
+        return ("lane", coord.args[0], int(coord.args[1]))
+    if isinstance(coord, sympy.floor):
+        inner = coord.args[0]
+        symbols = list(inner.free_symbols)
+        if len(symbols) == 1:
+            coeff = inner.coeff(symbols[0])
+            if inner == coeff * symbols[0] and coeff != 0 and (1 / coeff).is_integer:
+                return ("outer", symbols[0], int(1 / coeff))
+    raise NotImplementedError(
+        f"OpSpec->KTIR: axis {axis} of {arg.name!r} has coordinate {coord}, which "
+        "is not a whole, outer-stick or within-stick index of one symbol"
+    )
+
+
+def _split_whole(arg: TensorArg, symbol: Any, stick: int) -> TensorArg:
+    """``arg`` with its whole-``symbol`` axis viewed as ``(outer, lane)`` axes.
+
+    Splitting one axis into ``[size // stick, stick]`` keeps every element at its
+    address -- the strides are row-major of ``device_size`` either way -- so this
+    is a view, as ``_squeezed`` is.  It is what lets a matmul operand that holds
+    the contracted dim whole (a weight's ``K`` rows) name the same two iteration
+    dims as the operand that holds it split across sticks.
+    """
+    sizes: list[Any] = []
+    coords: list[Any] = []
+    for axis, (size, coord) in enumerate(
+        zip(arg.device_size, arg.device_coordinates, strict=True)
+    ):
+        if _coordinate_part(arg, axis) == ("whole", symbol):
+            if int(size) % stick:
+                raise NotImplementedError(
+                    f"OpSpec->KTIR: {arg.name!r} holds {symbol} whole over "
+                    f"{size} elements, which is not a whole number of "
+                    f"{stick}-element sticks"
+                )
+            sizes += [int(size) // stick, stick]
+            coords += [sympy.floor(symbol / stick), sympy.Mod(symbol, stick)]
+        else:
+            sizes.append(size)
+            coords.append(coord)
+    return dataclasses.replace(arg, device_size=sizes, device_coordinates=coords)
+
+
+def _contraction_nest(
+    spec: OpSpec,
+) -> tuple[TensorArg, list[TensorArg], Indexing, Any]:
+    """``(out, inputs, indexing, K)`` for a matmul: one generic over device dims.
+
+    The iteration dims are the distinct parts the operands' device axes index
+    (``_coordinate_part``): the output's in its axis order, then the contracted
+    ones in the first input's order.  So every map is a projection, which is the
+    form dataflow-scheduler accepts -- a linearised row such as ``d2 * 64 + d3``
+    it does not -- and the form the Triton path's physicalised contraction takes.
+    An input that holds a split dim whole is split to match (``_split_whole``).
+
+    ``K`` is the contracted symbol, found as SDSC finds it
+    (``matmul_reduction_dim``): both inputs index it and the output does not.
+    """
+    inputs = [arg for arg in spec.args if arg.is_input]
+    outputs = [arg for arg in spec.args if not arg.is_input]
+    if len(inputs) != 2 or len(outputs) != 1:
+        raise NotImplementedError(
+            f"OpSpec->KTIR: matmul {spec.op!r} takes {len(inputs)} input(s) and "
+            f"writes {len(outputs)} output(s); a matmul here is two and one"
+        )
+    [out] = outputs
+    k = matmul_reduction_dim(spec.iteration_space, spec.args)
+    if k is None:
+        raise NotImplementedError(
+            f"OpSpec->KTIR: matmul {spec.op!r} has no single contracted symbol"
+        )
+    args = [*inputs, out]
+    # Every symbol some operand splits across sticks, and the stick it splits at.
+    sticks: dict[Any, int] = {}
+    for arg in args:
+        for axis in range(len(arg.device_size)):
+            part = _coordinate_part(arg, axis)
+            if part is not None and part[0] != "whole":
+                if sticks.setdefault(part[1], part[2]) != part[2]:
+                    raise NotImplementedError(
+                        f"OpSpec->KTIR: {part[1]} is split at two stick sizes"
+                    )
+    for symbol, stick in sticks.items():
+        args = [_split_whole(arg, symbol, stick) for arg in args]
+    parts = [
+        [_coordinate_part(arg, axis) for axis in range(len(arg.device_size))]
+        for arg in args
+    ]
+    dims: list[tuple] = []
+    extent: dict[tuple, int] = {}
+    for arg, row in zip([args[-1], *args[:-1]], [parts[-1], *parts[:-1]]):
+        for part, size in zip(row, arg.device_size):
+            if part is None:
+                continue
+            if part not in extent:
+                dims.append(part)
+                extent[part] = int(size)
+            elif extent[part] != int(size):
+                raise NotImplementedError(
+                    f"OpSpec->KTIR: {arg.name!r} spans {size} along {part}, where "
+                    f"another operand spans {extent[part]}"
+                )
+    out_parts = {part for part in parts[-1] if part is not None}
+    for part in dims:
+        if (part[1] == k) == (part in out_parts):
+            raise NotImplementedError(
+                f"OpSpec->KTIR: matmul {spec.op!r} indexes {part} "
+                f"{'in' if part in out_parts else 'outside'} its output, so it is "
+                f"not a contraction over {k}"
+            )
+    indexing = Indexing(
+        iters=tuple(REDUCTION if part[1] == k else PARALLEL for part in dims),
+        maps=tuple(
+            tuple(None if part is None else dims.index(part) for part in row)
+            for row in parts
+        ),
+    )
+    return args[-1], args[:-1], indexing, k
+
+
 def _parallel_surface(
     arm: Arm, operands: int, rank: int
 ) -> tuple[Surface, Indexing | None]:
@@ -2147,7 +2290,21 @@ class KernelPlan:
                 )
         reduce_dims: tuple[int, ...] = ()
         indexing: Indexing | None = None
-        if spec.is_reduction:
+        contracted = None
+        if recipe.contracts:
+            # A matmul plans its own nest: one generic over the operands' device
+            # dims, with an operand that holds the contracted dim whole viewed as
+            # split (``_contraction_nest``).  The rewritten args replace the
+            # spec's here, before ``_access_of``, as the squeezed output of a
+            # reduction does below.
+            out, inputs, indexing, contracted = _contraction_nest(spec)
+            surface = Surface.GENERIC
+            reduce_dims = tuple(
+                dim
+                for dim, iterator in enumerate(indexing.iters)
+                if iterator == REDUCTION
+            )
+        elif spec.is_reduction:
             # What iteration nest a reduction wants is a fact about its operands'
             # coordinates, so it is derived here (once) and carried on the step,
             # not re-derived from the op name at emit time.
@@ -2178,6 +2335,14 @@ class KernelPlan:
             symbol: division.div
             for symbol, division in zip(symbols, divisions, strict=True)
         }
+        if contracted is not None and divisors.get(contracted, 1) > 1:
+            # Each core would hold a partial sum over its share of K, and the
+            # cross-core fold that completes them is not emitted yet.
+            raise NotImplementedError(
+                f"OpSpec->KTIR: matmul {spec.op!r} splits its contracted dim "
+                f"{contracted} across {divisors[contracted]} cores; a K-split "
+                "matmul needs a cross-core fold, which is not supported yet"
+            )
         broadcast = False
         if not spec.is_reduction:
             # A read of a statistic is squeezed the way its PRODUCER's output was,
@@ -3048,17 +3213,21 @@ def validated_roles(spec: OpSpec) -> tuple[TensorArg, list[TensorArg]]:
 class BindingKind(enum.Enum):
     """What ``Arm.binding()`` returns, which is what decides how it is used.
 
-    Three kinds, and the surface follows from the kind plus (for a ``COMBINER``)
+    Four kinds, and the surface follows from the kind plus (for a ``COMBINER``)
     the shape of the reduction:
 
-      NAMED    a whole-op builder for a linalg op that already exists
-               (``linalg.add``).  Elementwise; emitted bare.
-      PAYLOAD  a scalar builder for a parallel body (a ``spyreop`` intrinsic).
-               Elementwise, but no named op wraps it, so it needs a generic.
-      COMBINER a two-operand scalar folded into the accumulator (``arith.addf``).
-               The only kind that reduces.
+      NAMED       a whole-op builder for a linalg op that already exists
+                  (``linalg.add``).  Elementwise; emitted bare.
+      PAYLOAD     a scalar builder for a parallel body (a ``spyreop`` intrinsic).
+                  Elementwise, but no named op wraps it, so it needs a generic.
+      COMBINER    a two-operand scalar folded into the accumulator
+                  (``arith.addf``).  Reduces one operand.
+      CONTRACTION a three-operand scalar ``(acc, a, b)`` that folds the product
+                  of two operands into the accumulator (a matmul).  Reduces the
+                  dims both operands index and the result does not, so it is
+                  always a generic, and its accumulator starts at zero.
 
-    No separate ``reduces`` flag: reducing *is* ``kind is COMBINER``, because a
+    No separate ``reduces`` flag: reducing *is* ``kind in _REDUCING``, because a
     named linalg op is elementwise and a parallel-body payload does not
     accumulate.  (``Recipe.reduces`` reads it off an arm for the whole op, which
     is sound because every arm of an op must agree on it.)
@@ -3073,6 +3242,11 @@ class BindingKind(enum.Enum):
     NAMED = enum.auto()
     PAYLOAD = enum.auto()
     COMBINER = enum.auto()
+    CONTRACTION = enum.auto()
+
+
+# The kinds that accumulate, and so the ones a spec must call a reduction.
+_REDUCING = frozenset({BindingKind.COMBINER, BindingKind.CONTRACTION})
 
 
 @dataclasses.dataclass(frozen=True)
@@ -3287,7 +3461,7 @@ class Recipe:
         # Reduction-ness is asked of the RECIPE (``reduces``), before any arm is
         # chosen, so every arm has to answer it the same way or the property is
         # reading one arm and speaking for the others.
-        if len({arm.kind is BindingKind.COMBINER for arm in arms}) > 1:
+        if len({arm.kind in _REDUCING for arm in arms}) > 1:
             raise ValueError(
                 "OpSpec->KTIR: an op's arms must agree on whether it reduces, but "
                 f"{sorted({arm.kind.name for arm in arms})} do not"
@@ -3308,7 +3482,12 @@ class Recipe:
         answers for the recipe.  It exists so that the family check in ``_stages``
         gets its one bit without selecting an arm, which it cannot do yet.
         """
-        return _arms(self.arms)[0].kind is BindingKind.COMBINER
+        return _arms(self.arms)[0].kind in _REDUCING
+
+    @property
+    def contracts(self) -> bool:
+        """Whether this op is a contraction (a matmul), which plans its own nest."""
+        return _arms(self.arms)[0].kind is BindingKind.CONTRACTION
 
     def arm(self, dtype: DataFormats | None, *, broadcast: bool = False) -> Arm:
         """The arm this request reaches, or raise.
@@ -3704,7 +3883,12 @@ class KtirBuilder:
             case Surface.REDUCE:
                 value = self._emit_reduce(arm.binding(), ins, step)
             case Surface.GENERIC:
-                value = self._emit_generic(arm.binding(), ins, step)
+                value = self._emit_generic(
+                    arm.binding(),
+                    ins,
+                    step,
+                    zero=arm.kind is BindingKind.CONTRACTION,
+                )
             case _:
                 raise AssertionError(f"unplanned surface {step.surface} of {step.op!r}")
         self.result(
@@ -4100,6 +4284,22 @@ class KtirBuilder:
                 binding=_written_here(lambda mask, a, b: spyreop.select(mask, a, b)),
             ),
         ),
+        # A matmul is one generic over the operands' device dims (see
+        # ``_contraction_nest``), with the product folded into the accumulator.
+        # At 16 bits and no wider: the device multiplies 16-bit operands into a
+        # 16-bit result, accumulating inside the array, which is also how SDSC's
+        # ``batchmatmul`` states it -- a widening cast here would be an FP32
+        # tensor, and an FP32 tensor on Spyre is a staggered one.
+        "batchmatmul": Recipe(
+            arity=2,
+            arms=Arm(
+                kind=BindingKind.CONTRACTION,
+                binding=_written_here(
+                    lambda acc, a, b: arith.addf(arith.mulf(a, b), acc)
+                ),
+                dtypes=(DataFormats.SEN169_FP16,),
+            ),
+        ),
         "sum": Recipe(
             arity=1, arms=Arm(kind=BindingKind.COMBINER, binding=lambda: arith.addf)
         ),
@@ -4350,7 +4550,9 @@ class KtirBuilder:
             dimensions=list(step.reduce_dims),
         )(body)
 
-    def _emit_generic(self, payload: Callable, ins: Sequence, step: ComputeStep):
+    def _emit_generic(
+        self, payload: Callable, ins: Sequence, step: ComputeStep, *, zero=False
+    ):
         """``linalg.generic`` stating the plan's maps and iterators.
 
         The surface for a nest nothing else can spell.  Two callers reach it and
@@ -4367,12 +4569,31 @@ class KtirBuilder:
         ``step.attrs`` are the payload's non-operand scalars, passed as keyword
         arguments.  They were read from the spec's ``op_info`` when the step was
         planned, so nothing here knows what an op's attributes mean.
+
+        ``zero`` starts the accumulator at zero instead of leaving it
+        uninitialised: a contraction's sum begins there, and the scheduler's
+        reduction passes, which materialise a reduction's identity, leave a
+        contraction alone.
         """
         indexing = step.indexing
         # Every GENERIC step carries one (the plan's field invariant); reaching
         # here without it is a plan bug, not an unsupported request.
         assert indexing is not None, f"generic {step.op!r} with no indexing record"
-        _extents, _elt_t, dest = self._destination(step)
+        if zero:
+            extents = list(step.out.extent)
+            result_t = ir.RankedTensorType.get(
+                extents, self.named_type(step.out.elems.value)
+            )
+            dest = self.val(
+                arith.ConstantOp(
+                    result_t,
+                    ir.DenseElementsAttr.get_splat(
+                        result_t, ir.FloatAttr.get(result_t.element_type, 0.0)
+                    ),
+                )
+            )
+        else:
+            _extents, _elt_t, dest = self._destination(step)
         rank = len(indexing.iters)
         reducing = bool(step.reduce_dims)
         attrs = dict(step.attrs)

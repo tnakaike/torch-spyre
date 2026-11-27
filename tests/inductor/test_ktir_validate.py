@@ -3280,6 +3280,118 @@ class TestEmissionCannotRefuse(unittest.TestCase):
         self.assertEqual({kind for _, kind in raised}, {"AssertionError"})
 
 
+def make_matmul_spec(
+    *, batched: bool = False, cores: int = 32, k_split: int = 1, dtype=FP16
+) -> OpSpec:
+    """``a @ b`` as the frontend projects it, divided over ``cores`` cores.
+
+    ``a[256, 1024] @ b[1024, 512]``, or with ``batched`` the
+    ``bmm(a[4, 128, 256], b[4, 256, 512])`` of the same family.  The device
+    layouts and coordinates are the frontend's: ``a`` holds K split across sticks
+    and ``b`` holds it whole, which is the case ``_contraction_nest`` splits.
+    ``cores=32`` divides the output dims the way the frontend does (M by 8 and N
+    by 4, or M by 4 and N by 8 for the batched form), and ``k_split`` divides K.
+    """
+    if batched:
+        b, m, n, k = sympy.symbols("c0 c1 c2 c3")
+        extents = {b: 4, m: 128, n: 512, k: 256}
+        split = {m: 4, n: 8} if cores == 32 else {}
+        sizes = [[128, 4, 4, 64], [256, 8, 4, 64], [128, 8, 4, 64]]
+        coords = [
+            [m, sympy.floor(k / 64), b, sympy.Mod(k, 64)],
+            [k, sympy.floor(n / 64), b, sympy.Mod(n, 64)],
+            [m, sympy.floor(n / 64), b, sympy.Mod(n, 64)],
+        ]
+    else:
+        m, n, k = sympy.symbols("c0 c1 c2")
+        extents = {m: 256, n: 512, k: 1024}
+        split = {m: 8, n: 4} if cores == 32 else {}
+        sizes = [[16, 256, 64], [8, 1024, 64], [8, 256, 64]]
+        coords = [
+            [sympy.floor(k / 64), m, sympy.Mod(k, 64)],
+            [sympy.floor(n / 64), k, sympy.Mod(n, 64)],
+            [sympy.floor(n / 64), m, sympy.Mod(n, 64)],
+        ]
+    if k_split > 1:
+        split[k] = k_split
+    space = {s: (extent, split.get(s, 1)) for s, extent in extents.items()}
+    return make_op_spec(
+        "batchmatmul",
+        is_reduction=True,
+        sizes=sizes,
+        coords_per_arg=coords,
+        space=space,
+        dtype=dtype,
+    )
+
+
+class TestMatmulPlan(unittest.TestCase):
+    """A matmul is one ``linalg.generic`` over its operands' device dims.
+
+    Every map is a projection: the output's dims, then the contracted ones, and
+    the weight that holds K whole is viewed as split so it names the same two
+    dims the activation's sticks do.  Plan-level, so no dialect is needed.
+    """
+
+    def test_mm_is_a_generic_over_device_dims(self):
+        plan = ktir.build_kernel_plan([make_matmul_spec()])
+        [step] = plan.steps
+        self.assertIs(step.surface, ktir.Surface.GENERIC)
+        # (N stick, M, N lane) are parallel, (K stick, K lane) are reduced.
+        self.assertEqual(step.indexing.iters, ("parallel",) * 3 + ("reduction",) * 2)
+        self.assertEqual(step.reduce_dims, (3, 4))
+        self.assertEqual(
+            step.indexing.maps,
+            (
+                (3, 1, 4),  # a: (K stick, M, K lane)
+                (0, 3, 4, 2),  # b, split: (N stick, K stick, K lane, N lane)
+                (0, 1, 2),  # the result: (N stick, M, N lane)
+            ),
+        )
+
+    def test_a_weight_holding_k_whole_is_viewed_as_split(self):
+        """``b``'s 1024 K rows become 16 sticks of 64, at the same addresses."""
+        plan = ktir.build_kernel_plan([make_matmul_spec()])
+        layout = plan.buffers["arg1"].layout
+        self.assertEqual(layout.extent, (8, 16, 64, 64))
+        self.assertEqual(layout.strides, (65536, 4096, 64, 1))
+
+    def test_each_core_reads_its_m_and_n_share_and_all_of_k(self):
+        plan = ktir.build_kernel_plan([make_matmul_spec()])
+        [step] = plan.steps
+        self.assertEqual(step.cores, 32)
+        self.assertEqual(step.ins[0][1].extent, (16, 32, 64))
+        self.assertEqual(step.ins[1][1].extent, (2, 16, 64, 64))
+        self.assertEqual(step.out.extent, (2, 32, 64))
+
+    def test_bmm_keeps_the_batch_dim_parallel(self):
+        plan = ktir.build_kernel_plan([make_matmul_spec(batched=True)])
+        [step] = plan.steps
+        # (M, N stick, batch, N lane) parallel, then (K stick, K lane).
+        self.assertEqual(step.indexing.iters, ("parallel",) * 4 + ("reduction",) * 2)
+        self.assertEqual(
+            step.indexing.maps,
+            ((0, 4, 2, 5), (4, 5, 1, 2, 3), (0, 1, 2, 3)),
+        )
+        self.assertEqual(plan.buffers["arg1"].layout.extent, (4, 64, 8, 4, 64))
+
+    def test_a_k_split_is_refused(self):
+        with self.assertRaisesRegex(NotImplementedError, "K-split matmul"):
+            ktir.build_kernel_plan([make_matmul_spec(cores=1, k_split=4)])
+
+    def test_only_16_bit_operands_are_accepted(self):
+        with self.assertRaises(NotImplementedError):
+            ktir.build_kernel_plan(
+                [make_matmul_spec(cores=1, dtype=DataFormats.IEEE_FP32)]
+            )
+
+    def test_the_recipe_contracts_and_reduces(self):
+        recipe = ktir.KtirBuilder.RECIPES["batchmatmul"]
+        self.assertTrue(recipe.reduces)
+        self.assertTrue(recipe.contracts)
+        self.assertFalse(ktir.KtirBuilder.RECIPES["sum"].contracts)
+
+
 class TestNoModuleLevelDialectImport(unittest.TestCase):
     """The property this whole file depends on, asserted rather than assumed.
 

@@ -30,6 +30,7 @@ from test_ktir_validate import (
     LX_SPACING,
     make_broadcast_op_spec,
     make_chained_op_specs,
+    make_matmul_spec,
     make_nested_op_spec,
     make_onstick_sum_specs,
     make_op_spec,
@@ -732,6 +733,86 @@ module {
         self.assertEqual(step.out.extent, (1, 64))
         self.assertEqual(plan.buffers["buf0"].layout.extent, (32, 64))
         self.assertNotIn("expand_shape", ktir.generate_ktir("k", self._sum_specs()))
+
+
+@unittest.skipUnless(
+    _mlir_ktdp_available(),
+    "mlir_ktdp with the func/arith/linalg/scf/tensor dialect bindings is not installed",
+)
+class TestMatmulEmission(unittest.TestCase):
+    """``a[256, 1024] @ b[1024, 512]`` on 32 cores, M by 8 and N by 4.
+
+    One ``linalg.generic`` over the device dims, the form dataflow-scheduler's
+    contraction patterns match and the one the Triton path's physicalised
+    contraction takes: 16-bit operands into a 16-bit result with no cast, the
+    product folded into an accumulator that starts at zero, and ``b``'s 1024 K
+    rows viewed as 16 sticks of 64 so every map is a projection.  The spec is the
+    frontend's own; this text is what ``TORCH_SPYRE_KTIR=1`` emits for it.
+    """
+
+    EXPECTED_MM_KTIR = """\
+#map = affine_map<(d0, d1, d2) -> (d0, d1, d2)>
+#map1 = affine_map<(d0, d1, d2, d3) -> (d0, d1, d2, d3)>
+#map2 = affine_map<(d0, d1, d2, d3, d4) -> (d3, d1, d4)>
+#map3 = affine_map<(d0, d1, d2, d3, d4) -> (d0, d3, d4, d2)>
+#map4 = affine_map<(d0, d1, d2, d3, d4) -> (d0, d1, d2)>
+#set = affine_set<(d0, d1, d2) : (d0 >= 0, -d0 + 15 >= 0, d1 >= 0, -d1 + 255 >= 0, d2 >= 0, -d2 + 63 >= 0)>
+#set1 = affine_set<(d0, d1, d2) : (d0 >= 0, -d0 + 15 >= 0, d1 >= 0, -d1 + 31 >= 0, d2 >= 0, -d2 + 63 >= 0)>
+#set2 = affine_set<(d0, d1, d2, d3) : (d0 >= 0, -d0 + 7 >= 0, d1 >= 0, -d1 + 15 >= 0, d2 >= 0, -d2 + 63 >= 0, d3 >= 0, -d3 + 63 >= 0)>
+#set3 = affine_set<(d0, d1, d2, d3) : (d0 >= 0, -d0 + 1 >= 0, d1 >= 0, -d1 + 15 >= 0, d2 >= 0, -d2 + 63 >= 0, d3 >= 0, -d3 + 63 >= 0)>
+#set4 = affine_set<(d0, d1, d2) : (d0 >= 0, -d0 + 7 >= 0, d1 >= 0, -d1 + 255 >= 0, d2 >= 0, -d2 + 63 >= 0)>
+#set5 = affine_set<(d0, d1, d2) : (d0 >= 0, -d0 + 1 >= 0, d1 >= 0, -d1 + 31 >= 0, d2 >= 0, -d2 + 63 >= 0)>
+module {
+  func.func @ktir_fused_mm_0(%arg0: index, %arg1: index, %arg2: index) attributes {grid = [32]} {
+    %c0 = arith.constant 0 : index
+    %0 = ktdp.get_compute_tile_id : index
+    %c8 = arith.constant 8 : index
+    %1 = arith.remsi %0, %c8 : index
+    %c8_0 = arith.constant 8 : index
+    %2 = arith.divsi %0, %c8_0 : index
+    %c32 = arith.constant 32 : index
+    %3 = arith.muli %1, %c32 : index
+    %4 = ktdp.construct_memory_view %arg0, sizes: [16, 256, 64], strides: [16384, 64, 1] {coordinate_set = #set, memory_space = #ktdp.memory_space<global>} : memref<16x256x64xf16>
+    %5 = ktdp.construct_access_tile %4[%c0, %3, %c0] {access_tile_order = #map, access_tile_set = #set1} : memref<16x256x64xf16> -> !ktdp.access_tile<16x32x64xindex>
+    %6 = ktdp.load %5 : <16x32x64xindex> -> tensor<16x32x64xf16>
+    %c2 = arith.constant 2 : index
+    %7 = arith.muli %2, %c2 : index
+    %8 = ktdp.construct_memory_view %arg1, sizes: [8, 16, 64, 64], strides: [65536, 4096, 64, 1] {coordinate_set = #set2, memory_space = #ktdp.memory_space<global>} : memref<8x16x64x64xf16>
+    %9 = ktdp.construct_access_tile %8[%7, %c0, %c0, %c0] {access_tile_order = #map1, access_tile_set = #set3} : memref<8x16x64x64xf16> -> !ktdp.access_tile<2x16x64x64xindex>
+    %10 = ktdp.load %9 : <2x16x64x64xindex> -> tensor<2x16x64x64xf16>
+    %cst = arith.constant dense<0.000000e+00> : tensor<2x32x64xf16>
+    %11 = linalg.generic {indexing_maps = [#map2, #map3, #map4], iterator_types = ["parallel", "parallel", "parallel", "reduction", "reduction"]} ins(%6, %10 : tensor<16x32x64xf16>, tensor<2x16x64x64xf16>) outs(%cst : tensor<2x32x64xf16>) {
+    ^bb0(%in: f16, %in_3: f16, %out: f16):
+      %16 = arith.mulf %in, %in_3 : f16
+      %17 = arith.addf %16, %out : f16
+      linalg.yield %17 : f16
+    } -> tensor<2x32x64xf16>
+    %c2_1 = arith.constant 2 : index
+    %12 = arith.muli %2, %c2_1 : index
+    %c32_2 = arith.constant 32 : index
+    %13 = arith.muli %1, %c32_2 : index
+    %14 = ktdp.construct_memory_view %arg2, sizes: [8, 256, 64], strides: [16384, 64, 1] {coordinate_set = #set4, memory_space = #ktdp.memory_space<global>} : memref<8x256x64xf16>
+    %15 = ktdp.construct_access_tile %14[%12, %13, %c0] {access_tile_order = #map, access_tile_set = #set5} : memref<8x256x64xf16> -> !ktdp.access_tile<2x32x64xindex>
+    ktdp.store %11, %15 : tensor<2x32x64xf16>, <2x32x64xindex>
+    return
+  }
+}
+"""
+
+    def test_mm_golden(self):
+        from torch_spyre._inductor.codegen.ktir import generate_ktir
+
+        emitted = generate_ktir("ktir_fused_mm_0", [make_matmul_spec()])
+        self.assertEqual(emitted, self.EXPECTED_MM_KTIR)
+
+    def test_bmm_emits_one_contraction(self):
+        from torch_spyre._inductor.codegen.ktir import generate_ktir
+
+        emitted = generate_ktir("k", [make_matmul_spec(batched=True)])
+        self.assertEqual(emitted.count("linalg.generic"), 1)
+        self.assertIn("sizes: [4, 64, 8, 4, 64]", emitted)
+        self.assertNotIn("extf", emitted)
+        self.assertNotIn("truncf", emitted)
 
 
 @unittest.skipUnless(
