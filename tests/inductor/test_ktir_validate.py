@@ -3437,7 +3437,9 @@ class TestMatmulPlan(unittest.TestCase):
             space={m: (256, 1), n: (512, 1)},
             first_arg_index=2,
         )
-        with self.assertRaisesRegex(NotImplementedError, "result of a K-split"):
+        with self.assertRaisesRegex(
+            NotImplementedError, "result of a cross-core reduction"
+        ):
             ktir.build_kernel_plan([matmul, silu])
 
     def test_only_16_bit_operands_are_accepted(self):
@@ -3484,6 +3486,48 @@ class TestMatmulPlan(unittest.TestCase):
         )
         with self.assertRaisesRegex(NotImplementedError, "different slices"):
             ktir.build_kernel_plan([matmul, silu])
+
+    @staticmethod
+    def _sum_over_divided_rows(name="buf0", first_arg_index=2, pooled=True):
+        """``sum(m[256, 512], dim=0)`` with its 256 rows divided over 32 cores,
+        as the frontend projects mm_sum's sum."""
+        n, m = sympy.symbols("c0 c1")
+        stick, lane = sympy.floor(n / 64), sympy.Mod(n, 64)
+        return make_op_spec(
+            "sum",
+            is_reduction=True,
+            inputs=1,
+            names=[name, "buf1"],
+            sizes=[[8, 256, 64], [1, 8, 64]],
+            coords_per_arg=[[stick, m, lane], [sympy.Integer(0), stick, lane]],
+            allocations=[{"hbm_pool": 0} if pooled else None, None],
+            space={n: (512, 1), m: (256, 32)},
+            first_arg_index=first_arg_index,
+        )
+
+    def test_a_sum_over_divided_rows_is_a_cross_core_reduction(self):
+        """The rule a K-split matmul follows holds for a sum too: its input is
+        composed from the 32 row slices, and the core holding the last runs it."""
+        plan = ktir.build_kernel_plan(
+            [self._sum_over_divided_rows(name="x", first_arg_index=0, pooled=False)]
+        )
+        [step] = plan.steps
+        self.assertEqual(step.holder, ((), 31))
+        [(name, rows)] = step.composed
+        self.assertEqual(name, "x")
+        self.assertEqual(len(rows.origins), 32)
+        self.assertEqual(rows.buffer.layout.extent, (8, 8, 64))
+        self.assertEqual(step.ins[0][1].extent, (8, 256, 64))
+
+    def test_a_matmul_hands_its_result_to_a_sum_over_divided_rows(self):
+        """mm_sum: the matmul writes the HBM pool divided by M and N, and the sum
+        reads it composed across all of them, so the slices need not match."""
+        matmul = make_matmul_spec(allocations=[None, None, {"hbm_pool": 0}])
+        plan = ktir.build_kernel_plan(
+            [matmul, self._sum_over_divided_rows()],
+            ktir.PlanOptions(frontend_pool_allocation=True),
+        )
+        self.assertEqual([step.op for step in plan.steps], ["batchmatmul", "sum"])
 
     def test_the_recipe_contracts_and_reduces(self):
         recipe = ktir.KtirBuilder.RECIPES["batchmatmul"]

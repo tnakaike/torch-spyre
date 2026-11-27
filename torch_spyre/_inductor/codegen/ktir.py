@@ -527,12 +527,14 @@ class ComputeStep:
     # step.  It is not derivable from ``surface`` alone: a GENERIC step is what a
     # broadcast operand forces, but also what any scalar PAYLOAD needs.
     broadcast: bool = False
-    # The operands read through a composed view, by buf_id: a K-split matmul's,
-    # each composed from every K slice so one contraction reads all of K.
+    # The operands read through a composed view, by buf_id: a cross-core
+    # reduction's, each composed from every slice of the reduced dim so one op
+    # reads all of it.
     composed: tuple[tuple[str, DistributedView], ...] = ()
     # Which cores run the stage when it is not every core: ``(steps, slice)``,
     # the stage runs where the tile id taken through ``steps`` is ``slice``.  A
-    # K-split matmul's holders of the finished sum (``_k_split_operands``).
+    # cross-core reduction's holders of the finished value
+    # (``_cross_core_holder``).
     holder: tuple[tuple[tuple[str, int], ...], int] | None = None
 
 
@@ -1869,7 +1871,7 @@ def _check_handoffs(specs: Sequence[Any], grid: tuple[int, ...]) -> None:
     writers: dict[str, OpSpec] = {}
     # The arg each writer wrote, which describes the buffer in its symbols.
     written: dict[str, TensorArg] = {}
-    # The results of K-split matmuls, which one core of each K group holds.
+    # The results of cross-core reductions, which one core of each group holds.
     k_split_results: set[str] = set()
     for spec in _op_specs(specs):
         # The arg roles read directly (``_roles``), since only which buffer an
@@ -1882,19 +1884,26 @@ def _check_handoffs(specs: Sequence[Any], grid: tuple[int, ...]) -> None:
         # owner's share, so it is the one reader that may take other slices than
         # the cores wrote: reading across the cores is what it is for.
         relayout = is_lx_relayout_identity(spec.op, spec.args, spec.op_info)
+        # A cross-core reduction reads its inputs through views composed of every
+        # slice (``_cross_core_operands``), so it too may read slices other cores
+        # wrote.  Its inputs are in HBM, where the cross-core order of a write
+        # and a read is the scheduler's (by address overlap), as it is for an LX
+        # relayout's.
+        cross_core = _split_reduced(spec) is not None
         for arg in inputs:
             if buf_id(arg) in k_split_results:
                 # Only the last core of each K group holds the finished sum
-                # (``_k_split_holder``), so a reader on any other core reads
+                # (``_cross_core_holder``), so a reader on any other core reads
                 # nothing.  The frontend hands it on through a relayout from
                 # those cores (``completed_producer_cores``), not yet supported.
                 raise NotImplementedError(
                     f"OpSpec->KTIR: {spec.op!r} reads {arg.name!r}, the result of "
-                    "a K-split matmul, which only the last core of each K group "
-                    "holds; reading it in the same kernel is not supported yet"
+                    "a cross-core reduction (a K-split matmul or a sum over divided "
+                    "rows), which only the last core of each group holds; reading "
+                    "it in the same kernel is not supported yet"
                 )
             writer = writers.get(buf_id(arg))
-            if writer is None or relayout:
+            if writer is None or relayout or cross_core:
                 continue
             if is_lx_relayout_identity(writer.op, writer.args, writer.op_info):
                 # A relayout's destination is held as its ownership says, so the
@@ -1920,11 +1929,8 @@ def _check_handoffs(specs: Sequence[Any], grid: tuple[int, ...]) -> None:
                 )
         writers[buf_id(out)] = spec
         written[buf_id(out)] = out
-        recipe = KtirBuilder.RECIPES.get(spec.op)
-        if recipe is not None and recipe.contracts:
-            k = matmul_reduction_dim(spec.iteration_space, spec.args)
-            if k is not None and int(spec.iteration_space[k][1]) > 1:
-                k_split_results.add(buf_id(out))
+        if cross_core:
+            k_split_results.add(buf_id(out))
 
 
 _CORE_ID = "core_id"
@@ -2074,29 +2080,78 @@ def _copy_index_steps(
     )
 
 
-def _k_split_holder(
-    divisions: Sequence[Division], contracted: Any, k_split: int
-) -> tuple[tuple[tuple[str, int], ...], int]:
-    """Which core of each K group holds a K-split matmul's finished sum.
+def _split_reduced(spec: OpSpec) -> tuple[Any, int] | None:
+    """``(symbol, slices)`` for the reduced dim ``spec`` divides across cores.
 
-    The core whose K slice is the LAST one, ``k_split - 1``, which is where the
-    SDSC path's finished sum lands, and nothing names it there either: the
-    frontend emits one K-split ``batchmatmul`` with K as the fastest-varying
-    core index (``config.core_id_k_fast_emission``), so the cores sharing an
-    output slice sit next to each other on the ring, and the backend chains the
-    partial sums along them, leaving the finished sum on the last.  The frontend
-    states that as a rule rather than reading it anywhere --
-    ``pass_utils.completed_reduction_split_on_buf`` ("the completed value is on
-    the last reduction slice"), from which
-    ``lx_relayout.derive_completed_reduction_routes`` builds a following
-    relayout's ``completed_producer_cores`` and ``op_spec_validation`` checks them
-    ("only their last core writes").  So this uses the same rule, read off the
-    same ``core_id_to_work_slice``, to keep a later relayout's
-    ``completed_producer_cores`` right.  On the KTIR path the guard states it:
-    the backend still chooses how the sum is formed, but who ends up with it is
-    the kernel's.
+    ``None`` if no reduced dim is divided.  A matmul's reduced dim is its K
+    (``matmul_reduction_dim``); another reduction's is a symbol its input indexes
+    and its output does not.  At most one, as the backend allows
+    (``work_division_constraints.plain_reduction_k_split_domains``).
     """
-    [division] = [d for d in divisions if d.symbol == str(contracted)]
+    recipe = KtirBuilder.RECIPES.get(spec.op)
+    if recipe is None or not recipe.reduces:
+        return None
+    if recipe.contracts:
+        k = matmul_reduction_dim(spec.iteration_space, spec.args)
+        reduced = [] if k is None else [k]
+    else:
+
+        def indexed(args: Sequence[TensorArg]) -> set:
+            return {
+                symbol
+                for arg in args
+                for coordinate in arg.device_coordinates
+                for symbol in sympy.sympify(coordinate).free_symbols
+            }
+
+        read = indexed([arg for arg in spec.args if arg.is_input])
+        written = indexed([arg for arg in spec.args if not arg.is_input])
+        reduced = [s for s in spec.iteration_space if s in read and s not in written]
+    split = [
+        (symbol, int(spec.iteration_space[symbol][1]))
+        for symbol in reduced
+        if int(spec.iteration_space[symbol][1]) > 1
+    ]
+    if len(split) > 1:
+        raise NotImplementedError(
+            f"OpSpec->KTIR: {spec.op!r} divides {len(split)} reduced dims across "
+            "cores; a cross-core reduction divides one"
+        )
+    return split[0] if split else None
+
+
+def _cross_core_holder(
+    divisions: Sequence[Division], reduced: Any, k_split: int
+) -> tuple[tuple[tuple[str, int], ...], int]:
+    """Which core of each group holds a cross-core reduction's finished value.
+
+    The core whose slice of the reduced dim is the LAST one, ``k_split - 1``:
+    where the SDSC path's finished value lands, for a matmul's K and a sum's rows
+    alike.  Nothing in the SDSC the frontend emits names that core.  The backend
+    (deeptools) treats any op whose reduced dim is in more than one work slice
+    as a cross-core reduction (``CrossCoreReductionAnalysis::
+    checkOpCrossCoreReduction``), groups the cores by their slices of the other
+    dims and orders each group by its slice of the reduced dim
+    (``getCrossCoreReductionGroupInfo``), chains the partial values along that
+    order (``DesignSpaceConfig::getCrossCoreChainOrder``, corelet 0), and stores
+    an HBM output from the last core of each group only (``dsi.cpp``: "Exclude
+    all but last core in coreGroup").  A second corelet chains the other way and
+    stores its half from the first core; KTIR has no corelets, so the last is
+    the one rule here.
+
+    The frontend relies on the same rule for a matmul without reading it
+    anywhere: it emits K as the fastest-varying core index
+    (``config.core_id_k_fast_emission``) so a group's cores sit next to each
+    other on the ring, ``pass_utils.completed_reduction_split_on_buf`` states
+    "the completed value is on the last reduction slice", and
+    ``lx_relayout.derive_completed_reduction_routes`` builds a following
+    relayout's ``completed_producer_cores`` from it, which ``op_spec_validation``
+    checks ("only their last core writes").  So this reads the same slice off the
+    same ``core_id_to_work_slice``, which keeps that relayout's cores right.  On
+    the KTIR path the guard states it: the backend still chooses how the value
+    is formed, but who ends up with it is the kernel's.
+    """
+    [division] = [d for d in divisions if d.symbol == str(reduced)]
     return division.steps, k_split - 1
 
 
@@ -2401,14 +2456,13 @@ class KernelPlan:
                 )
         reduce_dims: tuple[int, ...] = ()
         indexing: Indexing | None = None
-        contracted = None
         if recipe.contracts:
             # A matmul plans its own nest: one generic over the operands' device
             # dims, with an operand that holds the contracted dim whole viewed as
             # split (``_contraction_nest``).  The rewritten args replace the
             # spec's here, before ``_access_of``, as the squeezed output of a
             # reduction does below.
-            out, inputs, indexing, contracted = _contraction_nest(spec)
+            out, inputs, indexing, _contracted = _contraction_nest(spec)
             surface = Surface.GENERIC
             reduce_dims = tuple(
                 dim
@@ -2446,22 +2500,26 @@ class KernelPlan:
             symbol: division.div
             for symbol, division in zip(symbols, divisions, strict=True)
         }
-        k_split = divisors.get(contracted, 1) if contracted is not None else 1
+        split = _split_reduced(spec)
+        reduced, k_split = split if split is not None else (None, 1)
         composed: tuple[tuple[str, DistributedView], ...] = ()
         holder = None
         input_divisors = divisors
-        if k_split > 1:
+        if reduced is not None:
+            # A reduced dim divided across cores: a cross-core reduction, the
+            # one form for a matmul's K and a sum's rows alike.
             if levels:
                 raise NotImplementedError(
-                    f"OpSpec->KTIR: matmul {spec.op!r} splits its contracted dim "
-                    f"{contracted} and is coarse-tiled; a K-split matmul inside a "
-                    "loop is not supported yet"
+                    f"OpSpec->KTIR: {spec.op!r} divides its reduced dim {reduced} "
+                    "across cores and is coarse-tiled; a cross-core reduction "
+                    "inside a loop is not supported yet"
                 )
-            composed = self._k_split_operands(inputs, contracted, k_split)
-            # Every operand is read whole along K, from the view composed of its
-            # K slices, so its tile is the core's share of the other dims only.
-            input_divisors = {**divisors, contracted: 1}
-            holder = _k_split_holder(divisions, contracted, k_split)
+            composed = self._cross_core_operands(inputs, reduced, k_split)
+            # Every operand is read whole along the reduced dim, from the view
+            # composed of its slices, so its tile is the core's share of the
+            # other dims only.
+            input_divisors = {**divisors, reduced: 1}
+            holder = _cross_core_holder(divisions, reduced, k_split)
         broadcast = False
         if not spec.is_reduction:
             # A read of a statistic is squeezed the way its PRODUCER's output was,
@@ -2578,10 +2636,10 @@ class KernelPlan:
         # elements.
         _, division_rows = _divide(out, symbols, divisors)
         for level, division in enumerate(divisions):
-            if k_split > 1 and division.symbol == str(contracted):
-                # A K-split matmul's K division moves no output axis by design:
-                # the cores of a K group share one output slice, and only one of
-                # them writes it (``holder``).
+            if reduced is not None and division.symbol == str(reduced):
+                # A cross-core reduction's division of the reduced dim moves no
+                # output axis by design: the cores of a group share one output
+                # slice, and only one of them writes it (``holder``).
                 continue
             if not any(division_rows[level]):
                 raise NotImplementedError(
@@ -2789,17 +2847,19 @@ class KernelPlan:
             slice_rows=slice_rows,
         )
 
-    def _k_split_operands(
-        self, inputs: Sequence[TensorArg], contracted: Any, k_split: int
+    def _cross_core_operands(
+        self, inputs: Sequence[TensorArg], reduced: Any, k_split: int
     ) -> tuple[tuple[str, DistributedView], ...]:
-        """Each operand of a K-split matmul, composed from its K slices.
+        """Each operand of a cross-core reduction, composed from its slices.
 
-        The cross-core reduction of triton#245 section 7: the INPUTS are
-        composed, not the partial sums, and the contraction is written once over
-        the whole of K.  Part ``j`` is the operand's ``j``-th slice of K -- the
-        tile the frontend gives the cores of K slice ``j`` -- so the parts are
-        disjoint and cover the operand; how the sum is formed from them (the ring
-        the SDSC path uses, or anything else) is the backend's.
+        The cross-core reduction of triton#245 section 7, for a matmul's K and a
+        sum's rows alike: the INPUTS are composed, not the partial values, and
+        the op is written once over the whole of the reduced dim.  Part ``j`` is
+        the operand's ``j``-th slice of it -- the tile the frontend gives the
+        cores of slice ``j`` -- so the parts are disjoint and cover the operand;
+        how the value is formed from them (the ring the SDSC path uses, or
+        anything else) is the backend's.  An operand that does not index the
+        reduced dim is read as it is, so it is not composed.
 
         The memory space does not change the form, which is the point of
         composing: an operand in HBM is composed from slices of its one buffer in
@@ -2811,7 +2871,7 @@ class KernelPlan:
         for arg in inputs:
             if lx_address_of(arg) is not None or is_threaded(arg):
                 raise NotImplementedError(
-                    f"OpSpec->KTIR: operand {arg.name!r} of a K-split matmul is "
+                    f"OpSpec->KTIR: operand {arg.name!r} of a cross-core reduction is "
                     "not in HBM; composing its K slices from the cores' LX is not "
                     "supported yet"
                 )
@@ -2820,20 +2880,22 @@ class KernelPlan:
             k_axes = []
             for axis in range(len(sizes)):
                 part = _coordinate_part(arg, axis)
-                if part is not None and part[1] == contracted:
+                if part is not None and part[1] == reduced:
                     if part[0] == "lane":
                         continue  # K's sticks are divided, never a stick itself
                     if sizes[axis] % k_split:
                         raise NotImplementedError(
-                            f"OpSpec->KTIR: {k_split} K slices do not divide axis "
+                            f"OpSpec->KTIR: {k_split} slices of {reduced} do not divide axis "
                             f"{axis} of {arg.name!r} ({sizes[axis]})"
                         )
                     slice_sizes[axis] = sizes[axis] // k_split
                     k_axes.append(axis)
+            if not k_axes:
+                continue
             if len(k_axes) != 1:
                 raise NotImplementedError(
-                    f"OpSpec->KTIR: {arg.name!r} spreads K over {len(k_axes)} "
-                    "divided axes; a K-split operand divides one"
+                    f"OpSpec->KTIR: {arg.name!r} spreads {reduced} over {len(k_axes)} "
+                    "divided axes; a cross-core reduction's operand divides one"
                 )
             [k_axis] = k_axes
             layout, _ = _solve_layout(arg, ())
@@ -4079,8 +4141,9 @@ class KtirBuilder:
         """Emit the body under ``scf.if`` on the tile id's slice being ``slice_``.
 
         The slice is the tile id taken through ``steps``, as ``core_portions``
-        takes it: for a K-split matmul, the core's K slice, so the body runs on
-        the core of each K group that holds the finished sum and nowhere else --
+        takes it: for a cross-core reduction, the core's slice of the reduced
+        dim, so the body runs on the core of each group that holds the finished
+        value and nowhere else --
         the load and the fold included, so the other cores issue no transfer
         (triton#245 section 7, "the destination set").
         """
